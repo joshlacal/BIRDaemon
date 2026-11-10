@@ -33,6 +33,7 @@ impl BotLlmResponder for EchoResponder {
 
 struct LocalLiveDsState {
     receipt_sk: P256SigningKey,
+    device_keys: BTreeMap<(String, String), Vec<u8>>,
     pds_records: BTreeMap<(String, String, String), Value>,
     convo_kps: BTreeMap<(String, String), Vec<Value>>,
     dr_keys: BTreeMap<String, Vec<(String, Value, Value)>>,
@@ -48,6 +49,7 @@ impl LocalLiveDsState {
     fn new() -> Self {
         Self {
             receipt_sk: P256SigningKey::random(&mut rand::rngs::OsRng),
+            device_keys: BTreeMap::new(),
             pds_records: BTreeMap::new(),
             convo_kps: BTreeMap::new(),
             dr_keys: BTreeMap::new(),
@@ -79,6 +81,81 @@ impl LocalLiveDsState {
             }]
         })
     }
+}
+
+fn control_sequencer_receipt(
+    state: &LocalLiveDsState,
+    ds_did: &str,
+    entry: &Value,
+    coordinate: &Value,
+) -> Value {
+    let signed_request = &entry["signedRequest"];
+    let body = &signed_request["body"];
+    let actor_did = body["actorDid"].as_str().expect("control actor DID");
+    let actor_device_id = body["actorDeviceId"]
+        .as_str()
+        .expect("control actor device");
+    let kind = catbird_mls::client::chat_wire::signed_entry_kind(entry)
+        .expect("known control mutation kind");
+    let public_key = state
+        .device_keys
+        .get(&(actor_did.to_string(), actor_device_id.to_string()))
+        .expect("enrolled control actor key");
+    let (_, request_digest) =
+        catbird_mls::client::chat_wire::verify_signed_mutation_body_and_digest(
+            signed_request,
+            kind,
+            public_key,
+        )
+        .expect("valid control mutation");
+    let conversation_id = entry["conversationId"]
+        .as_str()
+        .expect("control conversation");
+    let entry_id = entry["entryId"].as_str().expect("control entry ID");
+    let seq = entry["seq"].as_u64().expect("control seq");
+    let generation = coordinate["generation"]
+        .as_u64()
+        .expect("control generation");
+    let group_id = catbird_mls::client::chat_wire::json_bytes(&coordinate["groupId"])
+        .expect("control group ID");
+    let epoch = coordinate["epoch"].as_u64().expect("control epoch");
+    let issued_at_ms = chrono::DateTime::parse_from_rfc3339(
+        entry["receivedAt"].as_str().expect("control receivedAt"),
+    )
+    .expect("control timestamp")
+    .timestamp_millis();
+    let payload = SequencerReceiptPayload {
+        sequencer_did: ds_did.to_string(),
+        conversation_id: conversation_id.to_string(),
+        group_id,
+        epoch,
+        sender_device_did_url: format!("{actor_did}#{actor_device_id}"),
+        entry_id: entry_id.to_string(),
+        archive_commitment: request_digest,
+        seq,
+        issued_at_ms,
+    };
+    let signed = sign_sequencer_receipt(
+        &state.receipt_sk,
+        &format!("{ds_did}#mls-receipt-1"),
+        &payload,
+    )
+    .expect("sign control receipt");
+    json!({
+        "kid": signed.key_id,
+        "sequencerDid": signed.payload.sequencer_did,
+        "conversationId": signed.payload.conversation_id,
+        "generation": generation,
+        "groupId": { "$bytes": STANDARD.encode(&signed.payload.group_id) },
+        "epoch": signed.payload.epoch,
+        "seq": signed.payload.seq,
+        "entryId": signed.payload.entry_id,
+        "senderDid": actor_did,
+        "senderDeviceId": actor_device_id,
+        "archiveCommitment": { "$bytes": STANDARD.encode(signed.payload.archive_commitment) },
+        "issuedAtMs": signed.payload.issued_at_ms,
+        "signature": { "$bytes": STANDARD.encode(signed.signature) },
+    })
 }
 
 fn pct_decode(s: &str) -> String {
@@ -259,6 +336,9 @@ fn handle_ds_http(
         let did = b["actorDid"].as_str().unwrap().to_string();
         let dev = b["deviceId"].as_str().unwrap().to_string();
         let kps = b["keyPackages"].as_array().cloned().unwrap_or_default();
+        let signature_public_key =
+            catbird_mls::client::chat_wire::json_bytes(&b["signaturePublicKey"])
+                .expect("enrollment signature public key");
         // `blue.catbird.chat.defs#deviceView`, as mls-ds answers: the core binds enrollment to
         // this exact device, key and generation before any PDS write.
         let device = json!({
@@ -272,6 +352,8 @@ fn handle_ds_http(
             "availablePackageCount": kps.len(),
             "reservedPackageCount": 0,
         });
+        g.device_keys
+            .insert((did.clone(), dev.clone()), signature_public_key);
         g.convo_kps.entry((did, dev)).or_default().extend(kps);
         return (200, json!({ "device": device }));
     }
@@ -324,22 +406,26 @@ fn handle_ds_http(
                 "snapshotSeq": 1,
             }),
         );
-        g.entries.entry(cid.clone()).or_default().push(json!({
+        let mut entry = json!({
             "$type": "blue.catbird.chat.defs#creationEntry",
+            "entryId": b["transitionId"],
+            "conversationId": cid,
             "seq": 1,
-            "coordinates": coords.clone(),
             "signedRequest": sr,
-        }));
+            "receivedAt": b["signedAt"],
+        });
+        entry["sequencerReceipt"] = control_sequencer_receipt(&g, ds_did, &entry, &coords);
+        g.entries
+            .entry(cid.clone())
+            .or_default()
+            .push(entry.clone());
         // `mls-ds` answers the sequenced creation entry carrying the exact signed request.
         return (
             200,
             json!({ "result": {
                 "$type": "blue.catbird.chat.defs#conversationCreatedResult",
                 "coordinates": coords,
-                "entry": {
-                    "entryId": b["transitionId"], "conversationId": cid, "seq": 1,
-                    "signedRequest": sr, "receivedAt": b["signedAt"],
-                },
+                "entry": entry,
             }}),
         );
     }
@@ -376,14 +462,21 @@ fn handle_ds_http(
                 }
             }
         }
-        let entries = g.entries.entry(cid.clone()).or_default();
-        let next_seq = (entries.len() as i64) + 1;
-        entries.push(json!({
+        let next_seq = (g.entries.get(&cid).map(Vec::len).unwrap_or(0) as i64) + 1;
+        let mut entry = json!({
             "$type": "blue.catbird.chat.defs#participantAcceptanceEntry",
+            "entryId": b["transitionId"],
+            "conversationId": cid,
             "seq": next_seq,
             "coordinates": next_coords.clone(),
             "signedRequest": sr,
-        }));
+            "receivedAt": b["signedAt"],
+        });
+        entry["sequencerReceipt"] = control_sequencer_receipt(&g, ds_did, &entry, &next_coords);
+        g.entries
+            .entry(cid.clone())
+            .or_default()
+            .push(entry.clone());
         g.conversations.get_mut(&cid).unwrap()["snapshotSeq"] = json!(next_seq);
         let view = json!({
             "$type": "blue.catbird.chat.defs#leafRecoveryView",
@@ -416,10 +509,15 @@ fn handle_ds_http(
             .entry(inviter_did)
             .or_default()
             .push(view.clone());
-        // `mls-ds` `acceptance_response`: the acceptance's coordinate and recovery view.
+        // `mls-ds` `acceptance_response`: the acceptance's entry, coordinate and recovery.
         return (
             200,
-            json!({ "seq": next_seq, "coordinates": next_coords, "recovery": view }),
+            json!({
+                "seq": next_seq,
+                "coordinates": next_coords,
+                "entry": entry,
+                "recovery": view,
+            }),
         );
     }
     if target.contains("/xrpc/blue.catbird.chat.submitTransition") {
@@ -452,11 +550,26 @@ fn handle_ds_http(
                     }));
             }
         }
-        g.entries.entry(cid.clone()).or_default().push(json!({
+        let entry_kind = match btype.trim_start_matches("blue.catbird.chat.defs#") {
+            "commitTransitionBody" => "commitEntry",
+            "leafRecoveryFulfillmentBody" => "leafRecoveryFulfillmentEntry",
+            "policyTransitionBody" => "policyEntry",
+            "metadataTransitionBody" => "metadataEntry",
+            other => panic!("fixture has no entry kind for {other}"),
+        };
+        let mut entry = json!({
+            "$type": format!("blue.catbird.chat.defs#{entry_kind}"),
+            "entryId": b["transitionId"],
+            "conversationId": cid,
             "seq": next_seq,
-            "coordinates": next_coords.clone(),
             "signedRequest": sr,
-        }));
+            "receivedAt": b["signedAt"],
+        });
+        entry["sequencerReceipt"] = control_sequencer_receipt(&g, ds_did, &entry, &next_coords);
+        g.entries
+            .entry(cid.clone())
+            .or_default()
+            .push(entry.clone());
         if let Some(st) = g.conversations.get_mut(&cid) {
             st["coordinates"] = next_coords.clone();
             st["snapshotSeq"] = json!(next_seq);
@@ -493,23 +606,12 @@ fn handle_ds_http(
                 });
             }
         }
-        let entry_kind = match btype.trim_start_matches("blue.catbird.chat.defs#") {
-            "commitTransitionBody" => "commitEntry",
-            "leafRecoveryFulfillmentBody" => "leafRecoveryFulfillmentEntry",
-            "policyTransitionBody" => "policyEntry",
-            "metadataTransitionBody" => "metadataEntry",
-            other => panic!("fixture has no entry kind for {other}"),
-        };
         // `mls-ds` answers the sequenced entry carrying the exact signed request.
         return (
             200,
             json!({
                 "coordinates": next_coords,
-                "entry": {
-                    "$type": format!("blue.catbird.chat.defs#{entry_kind}"),
-                    "entryId": b["transitionId"], "conversationId": cid, "seq": next_seq,
-                    "signedRequest": sr, "receivedAt": b["signedAt"],
-                },
+                "entry": entry,
                 "welcomes": [],
             }),
         );
@@ -936,6 +1038,37 @@ async fn birdaemon_live_local_ds_welcome_mention_and_encrypted_reply_roundtrip()
     let first_replies = bot.sync_and_reply().await.expect("bot tick 1");
     assert!(first_replies.is_empty());
 
+    // A second conversation has an unverified entry. Its cursor must remain below the entry,
+    // while the healthy conversation below is still processed.
+    let failed_convo_id = uuid::Uuid::new_v4().to_string();
+    bot.create_group(
+        &failed_convo_id,
+        Vec::new(),
+        Some("Failed maintenance group".to_string()),
+    )
+    .expect("create failed group");
+    {
+        let mut state = ds_state.lock().unwrap();
+        let seq = state
+            .entries
+            .get(&failed_convo_id)
+            .map(Vec::len)
+            .unwrap_or(0) as u64
+            + 1;
+        state
+            .entries
+            .entry(failed_convo_id.clone())
+            .or_default()
+            .push(json!({
+                "$type": "blue.catbird.chat.defs#applicationEntry",
+                "entryId": uuid::Uuid::new_v4().to_string(),
+                "conversationId": failed_convo_id,
+                "seq": seq,
+                "signedRequest": {},
+                "receivedAt": "2026-11-11T00:00:00.000Z"
+            }));
+    }
+
     // Alice syncs leaf recovery inbox -> posts X-Wing Welcome for BIRDaemon, then sends @mention
     let mention_msg_id = uuid::Uuid::new_v4().to_string();
     let cid_cl = convo_uuid.clone();
@@ -975,6 +1108,21 @@ async fn birdaemon_live_local_ds_welcome_mention_and_encrypted_reply_roundtrip()
         .plaintext_json
         .contains("chirp reply to: hello @bird.catbird.blue live check!"));
     assert_eq!(ds_state.lock().unwrap().acked_welcomes.len(), 1);
+
+    let error = bot
+        .sync()
+        .expect_err("failed conversation must remain visible");
+    match error
+        .downcast_ref::<catbird_mls::MLSError>()
+        .expect("sync error type")
+    {
+        catbird_mls::MLSError::SyncIncomplete { failures, .. } => {
+            assert!(failures
+                .iter()
+                .any(|failure| failure.conversation_id == failed_convo_id));
+        }
+        other => panic!("unexpected sync error: {other}"),
+    }
 
     // Idempotency: Bot tick 3 must not re-reply to the same message
     let dup_replies = bot.sync_and_reply().await.expect("bot tick 3 idempotency");

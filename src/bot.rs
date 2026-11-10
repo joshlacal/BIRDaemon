@@ -1119,7 +1119,14 @@ impl FederatedBirdBot {
         let accept = self.config.accept_chat_requests;
         let convos =
             tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<ConversationRow>> {
-                sdk.sync()?;
+                if let Err(error) = sdk.sync() {
+                    match error {
+                        MLSError::SyncIncomplete { .. } => {
+                            tracing::warn!(%error, "MLS sync incomplete; processing verified conversations");
+                        }
+                        other => return Err(other.into()),
+                    }
+                }
                 if accept {
                     for req in sdk.list_requests(Some("pending"))? {
                         sdk.accept_direct_request(&req.request_id)?;
