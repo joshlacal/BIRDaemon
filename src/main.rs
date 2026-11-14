@@ -1,7 +1,9 @@
 use std::sync::Arc;
 use tracing_subscriber::EnvFilter;
 
-use bird_daemon::bot::{FederatedBirdBot, FederatedBotConfig, HttpLlmResponder};
+use bird_daemon::bot::{
+    canonical_account_did, FederatedBirdBot, FederatedBotConfig, HttpLlmResponder,
+};
 use bird_daemon::config::{data_dir, load_config, load_secrets};
 use catbird_mls::client::REQUIRED_LABYRINTH_OAUTH_SCOPES;
 
@@ -118,6 +120,8 @@ async fn main() -> anyhow::Result<()> {
             fresh
         });
 
+    let resolved_did = canonical_account_did(&resolved_did)?;
+
     let bot_cfg = FederatedBotConfig {
         storage_root,
         bot_did: resolved_did,
@@ -138,6 +142,9 @@ async fn main() -> anyhow::Result<()> {
 
     let bot =
         FederatedBirdBot::open_and_enroll_with_pds_token(bot_cfg, responder, Some(pds_token))?;
+    if !cfg.admin_dids.is_empty() {
+        bot.add_ignored_account_dids(&cfg.admin_dids)?;
+    }
     tracing::info!(
         did = %bot.account_did(),
         mailbox_space = %bot.enrollment_receipt().mailbox_space_uri,

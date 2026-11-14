@@ -25,6 +25,8 @@ pub struct BirdConfig {
     pub accept_chat_requests: bool,
     pub reply_to_all_messages: bool,
     pub max_reply_characters: u32,
+    #[serde(default)]
+    pub admin_dids: Vec<String>,
 }
 
 fn default_device_id() -> String {

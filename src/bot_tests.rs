@@ -2,7 +2,8 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use crate::bot::{
-    BirdKeyStore, BirdPlatformTransport, BotLlmResponder, FederatedBirdBot, FederatedBotConfig,
+    canonical_account_did, is_same_account_did, strip_did_fragment, BirdKeyStore,
+    BirdPlatformTransport, BotLlmResponder, FederatedBirdBot, FederatedBotConfig,
 };
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
@@ -1658,4 +1659,549 @@ fn birdaemon_transport_does_not_follow_redirects() {
         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
         other => panic!("redirect target was contacted: {other:?}"),
     }
+}
+
+struct FailOnceThenEchoResponder {
+    fail_next: std::sync::atomic::AtomicBool,
+    seen_prompts: Mutex<Vec<String>>,
+}
+
+#[async_trait::async_trait]
+impl BotLlmResponder for FailOnceThenEchoResponder {
+    async fn generate_reply(&self, sender_did: &str, text: &str) -> anyhow::Result<String> {
+        if self
+            .fail_next
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            anyhow::bail!("simulated transient upstream LLM 502 error");
+        }
+        self.seen_prompts
+            .lock()
+            .unwrap()
+            .push(format!("{sender_did}:{text}"));
+        Ok(format!("chirp reply to: {text}"))
+    }
+}
+
+#[test]
+fn birdaemon_did_fragment_helpers_canonicalize_multidevice_identities() {
+    assert_eq!(
+        strip_did_fragment("  did:plc:birdaemoncleanbotaaaaaaa#dev-sibling-2  "),
+        "did:plc:birdaemoncleanbotaaaaaaa"
+    );
+    assert_eq!(strip_did_fragment("#orphan-fragment"), "");
+    assert_eq!(strip_did_fragment("   "), "");
+
+    assert_eq!(
+        canonical_account_did("DID:WEB:Bot.Catbird.Blue#ios-leaf-9").unwrap(),
+        "did:web:bot.catbird.blue"
+    );
+    assert!(is_same_account_did(
+        "did:plc:birdaemoncleanbotaaaaaaa#dev-1",
+        "did:plc:birdaemoncleanbotaaaaaaa"
+    ));
+    assert!(is_same_account_did(
+        "did:plc:birdaemoncleanbotaaaaaaa#dev-1",
+        "did:plc:birdaemoncleanbotaaaaaaa#dev-2"
+    ));
+    assert!(is_same_account_did(
+        "DID:WEB:Bot.Catbird.Blue#dev-a",
+        "did:web:bot.catbird.blue#dev-b"
+    ));
+    assert!(!is_same_account_did(
+        "did:plc:AbCdEfGhIjKlMnOpQrStUvWx#dev-1",
+        "did:plc:abcdefghijklmnopqrstuvwx#dev-1"
+    ));
+    assert!(!is_same_account_did(
+        "did:plc:alicepeer000001#dev-1",
+        "did:plc:birdaemoncleanbotaaaaaaa#dev-1"
+    ));
+    assert!(!is_same_account_did("", ""));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn birdaemon_replied_message_ids_survive_daemon_restart_and_crash_windows() {
+    const DS_DID: &str = "did:web:restartds.catbird.test";
+    const ALICE_DID: &str = "did:plc:alicerestartpeer234567aa";
+    const BOT_DID: &str = "did:plc:birdaemonrestart234567bb";
+
+    let (base_url, _ds_state) = spawn_local_live_ds_server(DS_DID).await;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let bot_root = tmp.path().join("bot");
+    let bot_device_id = uuid::Uuid::new_v4().to_string();
+    let scopes: Vec<String> = REQUIRED_LABYRINTH_OAUTH_SCOPES
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+
+    let make_bot_cfg = || FederatedBotConfig {
+        storage_root: bot_root.clone(),
+        bot_did: BOT_DID.to_string(),
+        bot_handle: "bird.catbird.blue".to_string(),
+        device_id: bot_device_id.clone(),
+        home_ds_did: DS_DID.to_string(),
+        home_ds_endpoint: base_url.clone(),
+        pds_endpoint: base_url.clone(),
+        pds_supports_spaces: true,
+        granted_oauth_scopes: scopes.clone(),
+        accept_chat_requests: true,
+        reply_to_all_messages: false,
+        max_reply_characters: 280,
+    };
+
+    // 1. Start bot instance #1 and enroll peer Alice.
+    let responder_v1 = Arc::new(EchoResponder {
+        seen_prompts: Mutex::new(Vec::new()),
+    });
+    let bot_v1 = FederatedBirdBot::open_and_enroll_with_pds_token_for_test(
+        make_bot_cfg(),
+        responder_v1.clone(),
+        Some(BOT_DID.to_string()),
+    )
+    .expect("open bot_v1");
+
+    let alice_dir = tmp.path().join("alice");
+    let alice_ks = Arc::new(BirdKeyStore::new(&alice_dir).expect("alice keystore"));
+    let alice_transport = Arc::new(
+        BirdPlatformTransport::with_identity_for_test(
+            base_url.clone(),
+            base_url.clone(),
+            ALICE_DID.to_string(),
+            DS_DID.to_string(),
+        )
+        .unwrap(),
+    );
+    alice_transport
+        .set_pds_oauth_token(Some(ALICE_DID.to_string()))
+        .unwrap();
+    let alice = CatbirdMlsClient::open(
+        CatbirdMlsClientConfig {
+            storage_root: alice_dir.to_string_lossy().to_string(),
+            account_did: ALICE_DID.to_string(),
+            device_id: uuid::Uuid::new_v4().to_string(),
+            home_ds_did: DS_DID.to_string(),
+            home_ds_endpoint: base_url.clone(),
+            pds_endpoint: base_url.clone(),
+        },
+        alice_ks,
+        alice_transport as Arc<dyn PlatformTransport>,
+        None,
+    )
+    .expect("open alice");
+    let scopes_cl = scopes.clone();
+    let alice_cl = Arc::clone(&alice);
+    tokio::task::spawn_blocking(move || alice_cl.enroll_device(&scopes_cl))
+        .await
+        .unwrap()
+        .expect("enroll alice");
+
+    let convo_id = uuid::Uuid::new_v4().to_string();
+    let cid_cl = convo_id.clone();
+    let alice_cl = Arc::clone(&alice);
+    tokio::task::spawn_blocking(move || {
+        alice_cl.create_group(
+            &cid_cl,
+            DS_DID,
+            vec![BOT_DID.to_string()],
+            Some("Restart Durability Room".to_string()),
+            None,
+        )
+    })
+    .await
+    .unwrap()
+    .expect("alice create_group");
+
+    assert!(bot_v1
+        .sync_and_reply()
+        .await
+        .expect("bot_v1 accept")
+        .is_empty());
+
+    let msg_1 = uuid::Uuid::new_v4().to_string();
+    let cid_cl = convo_id.clone();
+    let mid_cl = msg_1.clone();
+    let alice_cl = Arc::clone(&alice);
+    tokio::task::spawn_blocking(move || {
+        alice_cl.sync()?;
+        alice_cl.send_message(
+            &cid_cl,
+            &mid_cl,
+            "hello @bird.catbird.blue before daemon restart",
+        )
+    })
+    .await
+    .unwrap()
+    .expect("alice send msg_1");
+
+    let replies_v1 = bot_v1
+        .sync_and_reply()
+        .await
+        .expect("bot_v1 reply to msg_1");
+    assert_eq!(replies_v1.len(), 1);
+    let reply_1_id = replies_v1[0].message_id.clone();
+    let db_path = bot_v1.replied_state_db_path().to_path_buf();
+    assert!(db_path.exists(), "durable SQLite state DB must exist");
+    assert!(bot_v1.has_replied_to_message(&msg_1).unwrap());
+    assert_eq!(responder_v1.seen_prompts.lock().unwrap().len(), 1);
+
+    // 2. Simulate full daemon restart: drop bot_v1 and open bot_v2 on the same storage_root.
+    drop(bot_v1);
+    let responder_v2 = Arc::new(EchoResponder {
+        seen_prompts: Mutex::new(Vec::new()),
+    });
+    let bot_v2 = FederatedBirdBot::open_and_enroll_with_pds_token_for_test(
+        make_bot_cfg(),
+        responder_v2.clone(),
+        Some(BOT_DID.to_string()),
+    )
+    .expect("reopen bot_v2 after restart");
+    assert!(bot_v2.has_replied_to_message(&msg_1).unwrap());
+    let replies_v2 = bot_v2
+        .sync_and_reply()
+        .await
+        .expect("bot_v2 post-restart sync");
+    assert!(
+        replies_v2.is_empty(),
+        "restarted daemon must never double-reply to already-handled msg_1"
+    );
+    assert!(
+        responder_v2.seen_prompts.lock().unwrap().is_empty(),
+        "restarted daemon must not re-invoke LLM for already-handled msg_1"
+    );
+    drop(bot_v2);
+
+    // 3. Simulate unclean crash right after send_message committed locally before mark_sent:
+    //    downgrade msg_1 to status='pending' under an old crashed boot_id pointing at reply_1_id.
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("open durable bird.db");
+        let updated = conn
+            .execute(
+                "UPDATE replied_message_ids \
+                 SET status = 'pending', boot_id = 'crashed-boot-prior', reply_message_id = ?1 \
+                 WHERE account_did = ?2 AND message_id = ?3",
+                rusqlite::params![reply_1_id, BOT_DID, msg_1],
+            )
+            .expect("downgrade row to pending crash state");
+        assert_eq!(updated, 1);
+    }
+    let responder_v3 = Arc::new(EchoResponder {
+        seen_prompts: Mutex::new(Vec::new()),
+    });
+    let bot_v3 = FederatedBirdBot::open_and_enroll_with_pds_token_for_test(
+        make_bot_cfg(),
+        responder_v3.clone(),
+        Some(BOT_DID.to_string()),
+    )
+    .expect("reopen bot_v3 after simulated post-send crash");
+    assert!(
+        !bot_v3.has_replied_to_message(&msg_1).unwrap(),
+        "row starts as pending before crash reconciliation"
+    );
+    let replies_v3 = bot_v3
+        .sync_and_reply()
+        .await
+        .expect("bot_v3 reconcile committed pending reply");
+    assert!(
+        replies_v3.is_empty(),
+        "committed reply from crashed boot must be reconciled without sending a duplicate"
+    );
+    assert!(responder_v3.seen_prompts.lock().unwrap().is_empty());
+    assert!(
+        bot_v3.has_replied_to_message(&msg_1).unwrap(),
+        "reconciled pending reply must be promoted to sent in SQLite"
+    );
+    drop(bot_v3);
+
+    // 4. Transient LLM failure on msg_2 releases pending claim so the next tick replies once,
+    //    and a subsequent restart never re-replies to msg_1 or msg_2.
+    let msg_2 = uuid::Uuid::new_v4().to_string();
+    let cid_cl = convo_id.clone();
+    let mid_cl = msg_2.clone();
+    let alice_cl = Arc::clone(&alice);
+    tokio::task::spawn_blocking(move || {
+        alice_cl.send_message(
+            &cid_cl,
+            &mid_cl,
+            "hello @bird.catbird.blue second prompt after restart",
+        )
+    })
+    .await
+    .unwrap()
+    .expect("alice send msg_2");
+
+    let responder_v4 = Arc::new(FailOnceThenEchoResponder {
+        fail_next: std::sync::atomic::AtomicBool::new(true),
+        seen_prompts: Mutex::new(Vec::new()),
+    });
+    let bot_v4 = FederatedBirdBot::open_and_enroll_with_pds_token_for_test(
+        make_bot_cfg(),
+        responder_v4.clone(),
+        Some(BOT_DID.to_string()),
+    )
+    .expect("open bot_v4");
+    assert!(
+        bot_v4.sync_and_reply().await.is_err(),
+        "transient LLM failure must propagate without stranding pending claim"
+    );
+    assert!(!bot_v4.has_replied_to_message(&msg_2).unwrap());
+
+    let replies_v4 = bot_v4
+        .sync_and_reply()
+        .await
+        .expect("retry msg_2 after transient LLM failure");
+    assert_eq!(replies_v4.len(), 1);
+    assert!(replies_v4[0]
+        .plaintext_json
+        .contains("second prompt after restart"));
+    assert_eq!(responder_v4.seen_prompts.lock().unwrap().len(), 1);
+    assert_eq!(bot_v4.replied_message_ids().unwrap().len(), 2);
+    drop(bot_v4);
+
+    let responder_v5 = Arc::new(EchoResponder {
+        seen_prompts: Mutex::new(Vec::new()),
+    });
+    let bot_v5 = FederatedBirdBot::open_and_enroll_with_pds_token_for_test(
+        make_bot_cfg(),
+        responder_v5.clone(),
+        Some(BOT_DID.to_string()),
+    )
+    .expect("open bot_v5");
+    assert!(bot_v5.sync_and_reply().await.unwrap().is_empty());
+    assert!(responder_v5.seen_prompts.lock().unwrap().is_empty());
+
+    let cid_cl = convo_id.clone();
+    let alice_cl = Arc::clone(&alice);
+    let alice_msgs = tokio::task::spawn_blocking(move || {
+        alice_cl.sync()?;
+        alice_cl.list_messages(&cid_cl, None, 20)
+    })
+    .await
+    .unwrap()
+    .expect("alice final sync");
+    assert_eq!(
+        alice_msgs.len(),
+        4,
+        "conversation must contain exactly 2 prompts + 2 replies across restarts"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn birdaemon_suppresses_multidevice_did_fragment_self_sends_from_sibling_bot_and_admin_devices(
+) {
+    const DS_DID: &str = "did:web:multidevds.catbird.test";
+    const BOT_DID: &str = "did:plc:birdmultidevbot234567abc";
+    const ADMIN_DID: &str = "did:plc:birdadminoperat234567def";
+    const ALICE_DID: &str = "did:plc:alicepeerclient234567ghi";
+
+    let (base_url, _ds_state) = spawn_local_live_ds_server(DS_DID).await;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let scopes: Vec<String> = REQUIRED_LABYRINTH_OAUTH_SCOPES
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+
+    let responder = Arc::new(EchoResponder {
+        seen_prompts: Mutex::new(Vec::new()),
+    });
+    // Supply bot_did with a `#deviceId` fragment and `reply_to_all_messages = true` so ANY
+    // non-ignored sender would immediately trigger an LLM reply even without an @mention.
+    let bot_cfg = FederatedBotConfig {
+        storage_root: tmp.path().join("bot"),
+        bot_did: format!("{BOT_DID}#daemon-headless-leaf"),
+        bot_handle: "bird.catbird.blue".to_string(),
+        device_id: uuid::Uuid::new_v4().to_string(),
+        home_ds_did: DS_DID.to_string(),
+        home_ds_endpoint: base_url.clone(),
+        pds_endpoint: base_url.clone(),
+        pds_supports_spaces: true,
+        granted_oauth_scopes: scopes.clone(),
+        accept_chat_requests: true,
+        reply_to_all_messages: true,
+        max_reply_characters: 280,
+    };
+    let bot = FederatedBirdBot::open_and_enroll_with_pds_token_for_test(
+        bot_cfg,
+        responder.clone(),
+        Some(BOT_DID.to_string()),
+    )
+    .expect("enroll bot with fragment-qualified bot_did");
+    assert_eq!(bot.account_did(), BOT_DID);
+    // Register admin account via one device fragment; sends from ANY sibling `#deviceId` of that
+    // admin account must also be suppressed.
+    bot.add_ignored_account_dids([format!("{ADMIN_DID}#admin-iphone-leaf")])
+        .expect("register admin DID");
+
+    // Enroll live admin client (tablet device) + live peer Alice client.
+    let enroll_peer = |name: &str, did: &str| {
+        let dir = tmp.path().join(name);
+        let ks = Arc::new(BirdKeyStore::new(&dir).expect("peer keystore"));
+        let transport = Arc::new(
+            BirdPlatformTransport::with_identity_for_test(
+                base_url.clone(),
+                base_url.clone(),
+                did.to_string(),
+                DS_DID.to_string(),
+            )
+            .unwrap(),
+        );
+        transport
+            .set_pds_oauth_token(Some(did.to_string()))
+            .unwrap();
+        CatbirdMlsClient::open(
+            CatbirdMlsClientConfig {
+                storage_root: dir.to_string_lossy().to_string(),
+                account_did: did.to_string(),
+                device_id: uuid::Uuid::new_v4().to_string(),
+                home_ds_did: DS_DID.to_string(),
+                home_ds_endpoint: base_url.clone(),
+                pds_endpoint: base_url.clone(),
+            },
+            ks,
+            transport as Arc<dyn PlatformTransport>,
+            None,
+        )
+        .expect("open peer client")
+    };
+    let admin = enroll_peer("admin", ADMIN_DID);
+    let alice = enroll_peer("alice", ALICE_DID);
+    for peer in [&admin, &alice] {
+        let p = Arc::clone(peer);
+        let sc = scopes.clone();
+        tokio::task::spawn_blocking(move || p.enroll_device(&sc))
+            .await
+            .unwrap()
+            .expect("enroll peer");
+    }
+
+    // Alice creates a 3-member group with the bot and the admin account.
+    let convo_id = uuid::Uuid::new_v4().to_string();
+    let cid_cl = convo_id.clone();
+    let alice_cl = Arc::clone(&alice);
+    tokio::task::spawn_blocking(move || {
+        alice_cl.create_group(
+            &cid_cl,
+            DS_DID,
+            vec![BOT_DID.to_string(), ADMIN_DID.to_string()],
+            Some("Multi-Device Guard Room".to_string()),
+            None,
+        )
+    })
+    .await
+    .unwrap()
+    .expect("alice create 3-party group");
+
+    // 1) Bot accepts invitation -> Alice fulfills Bot Welcome -> Bot joins epoch 1.
+    assert!(bot.sync_and_reply().await.unwrap().is_empty());
+    let alice_cl = Arc::clone(&alice);
+    tokio::task::spawn_blocking(move || alice_cl.sync())
+        .await
+        .unwrap()
+        .expect("alice fulfill bot welcome");
+    assert!(bot.sync_and_reply().await.unwrap().is_empty());
+
+    // 2) Admin accepts invitation -> Alice fulfills Admin Welcome -> Admin joins epoch 2 and sends
+    //    a live encrypted message from its sibling tablet device.
+    let admin_cl = Arc::clone(&admin);
+    tokio::task::spawn_blocking(move || admin_cl.sync())
+        .await
+        .unwrap()
+        .expect("admin accept invite");
+    let alice_cl = Arc::clone(&alice);
+    tokio::task::spawn_blocking(move || alice_cl.sync())
+        .await
+        .unwrap()
+        .expect("alice fulfill admin welcome");
+    let admin_cl = Arc::clone(&admin);
+    let cid_cl = convo_id.clone();
+    tokio::task::spawn_blocking(move || {
+        admin_cl.sync()?;
+        admin_cl.send_message(
+            &cid_cl,
+            &uuid::Uuid::new_v4().to_string(),
+            "hey @bird.catbird.blue note from admin sibling tablet",
+        )
+    })
+    .await
+    .unwrap()
+    .expect("admin tablet send encrypted message");
+
+    // Bot syncs epoch 2 + decrypts admin's message, and MUST ignore it without calling LLM.
+    let admin_sync_replies = bot
+        .sync_and_reply()
+        .await
+        .expect("bot sync after admin message");
+    assert!(
+        admin_sync_replies.is_empty(),
+        "messages from admin sibling device must never be treated as incoming prompts"
+    );
+    let decrypted_in_bot = bot
+        .list_messages(&convo_id, 20)
+        .expect("bot list decrypted messages");
+    assert_eq!(
+        decrypted_in_bot.len(),
+        1,
+        "bot must have decrypted admin message locally while suppressing any reply"
+    );
+    assert_eq!(decrypted_in_bot[0].sender_did, ADMIN_DID);
+
+    // Direct checks on sibling bot `did#deviceId` fragments, admin `did#deviceId` fragments, and
+    // malformed sender strings across both handler entry points:
+    for ignored_sender in [
+        BOT_DID.to_string(),
+        format!("{BOT_DID}#sibling-bot-desktop-2"),
+        format!("  {BOT_DID}#ios-companion-leaf  "),
+        format!("{ADMIN_DID}#admin-ipad-3"),
+        String::new(),
+        "#missing-did".to_string(),
+    ] {
+        assert!(
+            bot.is_ignored_sender(&ignored_sender),
+            "{ignored_sender:?} must be classified as ignored"
+        );
+        assert!(bot
+            .handle_incoming_group_text(
+                &convo_id,
+                &ignored_sender,
+                "hey @bird.catbird.blue self-send check",
+            )
+            .await
+            .unwrap()
+            .is_none());
+        assert!(bot
+            .handle_incoming_message(
+                &convo_id,
+                &uuid::Uuid::new_v4().to_string(),
+                &ignored_sender,
+                "hey @bird.catbird.blue self-send message check",
+            )
+            .await
+            .unwrap()
+            .is_none());
+    }
+    assert!(
+        responder.seen_prompts.lock().unwrap().is_empty(),
+        "zero self/sibling/admin messages may reach the LLM responder"
+    );
+
+    // Real peer message from `did#deviceId` IS answered once, with `#deviceId` stripped before
+    // invoking the LLM responder.
+    let peer_msg_id = uuid::Uuid::new_v4().to_string();
+    let peer_reply = bot
+        .handle_incoming_message(
+            &convo_id,
+            &peer_msg_id,
+            &format!("{ALICE_DID}#alice-macbook-leaf"),
+            "hello from real peer device",
+        )
+        .await
+        .expect("handle peer message")
+        .expect("peer message must receive reply");
+    assert!(peer_reply
+        .plaintext_json
+        .contains("chirp reply to: hello from real peer device"));
+    let prompts = responder.seen_prompts.lock().unwrap().clone();
+    assert_eq!(
+        prompts,
+        vec![format!("{ALICE_DID}:hello from real peer device")]
+    );
 }

@@ -4,23 +4,24 @@
 //! via `catbird_mls::CatbirdMlsClient` and standard ATProto service auth / PDS OAuth tokens,
 //! with zero `nest` dependency, URL, or session coupling.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::{STANDARD as BASE64_STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
 use catbird_mls::client::{
-    evaluate_spaces_eligibility, CatbirdMlsClient, CatbirdMlsClientConfig, EnrollmentReceipt,
-    LabyrinthBackupStatus, PlatformChangeEvent, PlatformChangeObserver, PlatformHttpHeader,
-    PlatformHttpRequest, PlatformHttpResponse, PlatformKeyStore, PlatformTransport,
-    SpacesEligibilityInput,
+    evaluate_spaces_eligibility, normalize_account_did, CatbirdMlsClient, CatbirdMlsClientConfig,
+    EnrollmentReceipt, LabyrinthBackupStatus, PlatformChangeEvent, PlatformChangeObserver,
+    PlatformHttpHeader, PlatformHttpRequest, PlatformHttpResponse, PlatformKeyStore,
+    PlatformTransport, SpacesEligibilityInput,
 };
 use catbird_mls::storage::{ConversationRow, MessageRow};
 use catbird_mls::MLSError;
 use rand::RngCore;
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
 const SERVICE_AUTH_MAX_LIFETIME_SECONDS: i64 = 60;
 
@@ -632,9 +633,7 @@ impl BirdPlatformTransport {
         home_ds_did: String,
         allow_test_loopback: bool,
     ) -> Result<Self, MLSError> {
-        if !bot_did.starts_with("did:") {
-            return Err(MLSError::invalid_input("bot identity must be a DID"));
-        }
+        let bot_did = canonical_account_did(&bot_did)?;
         let mut transport = Self::new_with_policy(pds_endpoint, allow_test_loopback)?;
         transport.home_ds_base = Some(parse_base_url(
             &home_ds_endpoint,
@@ -961,6 +960,268 @@ fn extract_plaintext_body(plaintext_json: &str) -> String {
     plaintext_json.to_string()
 }
 
+/// Strip an optional `#<fragment>` (such as `#<deviceId>`) and surrounding whitespace from a DID
+/// or DID URL, returning the bare account DID slice.
+pub fn strip_did_fragment(did: &str) -> &str {
+    did.trim().split('#').next().unwrap_or("").trim()
+}
+
+/// Canonicalize an ATProto DID or `did#deviceId` URL into its bare account DID (`did:plc:...`,
+/// lowercase-domain `did:web:...`, etc.).
+pub fn canonical_account_did(did: &str) -> Result<String, MLSError> {
+    let bare = strip_did_fragment(did);
+    let mut parts = bare.splitn(3, ':');
+    if let (Some(scheme), Some(method), Some(rest)) = (parts.next(), parts.next(), parts.next()) {
+        if scheme.eq_ignore_ascii_case("did") {
+            let lowered_prefix = format!("did:{}:{rest}", method.to_ascii_lowercase());
+            return normalize_account_did(&lowered_prefix);
+        }
+    }
+    normalize_account_did(bare)
+}
+
+/// Return `true` when `lhs` and `rhs` designate the same ATProto account DID, ignoring any
+/// `#<deviceId>` fragment.
+pub fn is_same_account_did(lhs: &str, rhs: &str) -> bool {
+    match (canonical_account_did(lhs), canonical_account_did(rhs)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => {
+            let bare_a = strip_did_fragment(lhs);
+            let bare_b = strip_did_fragment(rhs);
+            !bare_a.is_empty() && bare_a.eq_ignore_ascii_case(bare_b)
+        }
+    }
+}
+
+fn replied_state_db_path(storage_root: &Path) -> PathBuf {
+    if storage_root
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|name| name == "catbird-mls")
+    {
+        storage_root.join("bird-state").join("bird.db")
+    } else {
+        storage_root.join("bird.db")
+    }
+}
+
+fn unix_now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ReplyClaim {
+    AlreadySent,
+    InFlightCurrentBoot,
+    RecoverPending { reply_message_id: String },
+    Claimed { reply_message_id: String },
+}
+
+/// Durable SQLite store for `replied_message_ids`, preventing duplicate LLM calls and duplicate
+/// encrypted MLS replies across daemon restarts and mid-flight crashes.
+struct RepliedMessageStore {
+    db_path: PathBuf,
+    conn: Mutex<Connection>,
+}
+
+impl RepliedMessageStore {
+    fn open(storage_root: &Path) -> anyhow::Result<Self> {
+        let db_path = replied_state_db_path(storage_root);
+        if let Some(parent) = db_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(&db_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o600));
+        }
+        conn.busy_timeout(Duration::from_secs(5))?;
+        #[cfg(target_vendor = "apple")]
+        conn.execute_batch("PRAGMA fullfsync = ON;\nPRAGMA checkpoint_fullfsync = ON;")?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;\n\
+             PRAGMA synchronous = FULL;\n\
+             PRAGMA foreign_keys = ON;\n\
+             CREATE TABLE IF NOT EXISTS replied_message_ids (\n\
+                 account_did      TEXT NOT NULL,\n\
+                 message_id       TEXT NOT NULL,\n\
+                 conversation_id  TEXT NOT NULL,\n\
+                 reply_message_id TEXT NOT NULL,\n\
+                 status           TEXT NOT NULL CHECK (status IN ('pending', 'sent')),\n\
+                 boot_id          TEXT NOT NULL,\n\
+                 updated_at_ms    INTEGER NOT NULL,\n\
+                 PRIMARY KEY (account_did, message_id)\n\
+             ) STRICT;\n\
+             CREATE INDEX IF NOT EXISTS idx_replied_message_ids_convo\n\
+                 ON replied_message_ids (account_did, conversation_id, updated_at_ms DESC);",
+        )?;
+        Ok(Self {
+            db_path,
+            conn: Mutex::new(conn),
+        })
+    }
+
+    fn path(&self) -> &Path {
+        &self.db_path
+    }
+
+    fn claim_for_reply(
+        &self,
+        account_did: &str,
+        conversation_id: &str,
+        message_id: &str,
+        boot_id: &str,
+    ) -> anyhow::Result<ReplyClaim> {
+        let now_ms = unix_now_ms();
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("replied_message_ids SQLite mutex poisoned"))?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing: Option<(String, String, String)> = tx
+            .query_row(
+                "SELECT reply_message_id, status, boot_id \
+                 FROM replied_message_ids \
+                 WHERE account_did = ?1 AND message_id = ?2",
+                params![account_did, message_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+
+        let outcome = match existing {
+            Some((_, status, _)) if status == "sent" => ReplyClaim::AlreadySent,
+            Some((reply_message_id, _, row_boot_id)) => {
+                if row_boot_id == boot_id {
+                    ReplyClaim::InFlightCurrentBoot
+                } else {
+                    tx.execute(
+                        "UPDATE replied_message_ids \
+                         SET boot_id = ?3, updated_at_ms = ?4 \
+                         WHERE account_did = ?1 AND message_id = ?2 AND status = 'pending'",
+                        params![account_did, message_id, boot_id, now_ms],
+                    )?;
+                    ReplyClaim::RecoverPending { reply_message_id }
+                }
+            }
+            None => {
+                let reply_message_id = uuid::Uuid::new_v4().to_string();
+                tx.execute(
+                    "INSERT INTO replied_message_ids \
+                     (account_did, message_id, conversation_id, reply_message_id, status, boot_id, updated_at_ms) \
+                     VALUES (?1, ?2, ?3, ?4, 'pending', ?5, ?6)",
+                    params![
+                        account_did,
+                        message_id,
+                        conversation_id,
+                        reply_message_id,
+                        boot_id,
+                        now_ms,
+                    ],
+                )?;
+                ReplyClaim::Claimed { reply_message_id }
+            }
+        };
+        tx.commit()?;
+        Ok(outcome)
+    }
+
+    fn mark_sent(
+        &self,
+        account_did: &str,
+        conversation_id: &str,
+        message_id: &str,
+        reply_message_id: &str,
+        boot_id: &str,
+    ) -> anyhow::Result<()> {
+        let now_ms = unix_now_ms();
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("replied_message_ids SQLite mutex poisoned"))?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO replied_message_ids \
+             (account_did, message_id, conversation_id, reply_message_id, status, boot_id, updated_at_ms) \
+             VALUES (?1, ?2, ?3, ?4, 'sent', ?5, ?6) \
+             ON CONFLICT(account_did, message_id) DO UPDATE SET \
+                 conversation_id = excluded.conversation_id, \
+                 reply_message_id = excluded.reply_message_id, \
+                 status = 'sent', \
+                 boot_id = excluded.boot_id, \
+                 updated_at_ms = excluded.updated_at_ms",
+            params![
+                account_did,
+                message_id,
+                conversation_id,
+                reply_message_id,
+                boot_id,
+                now_ms,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn release_pending(
+        &self,
+        account_did: &str,
+        message_id: &str,
+        boot_id: &str,
+    ) -> anyhow::Result<()> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("replied_message_ids SQLite mutex poisoned"))?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "DELETE FROM replied_message_ids \
+             WHERE account_did = ?1 AND message_id = ?2 AND status = 'pending' AND boot_id = ?3",
+            params![account_did, message_id, boot_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn is_sent(&self, account_did: &str, message_id: &str) -> anyhow::Result<bool> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("replied_message_ids SQLite mutex poisoned"))?;
+        let present: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM replied_message_ids \
+                 WHERE account_did = ?1 AND message_id = ?2 AND status = 'sent' \
+                 LIMIT 1",
+                params![account_did, message_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(present.is_some())
+    }
+
+    fn list_sent_ids(&self, account_did: &str) -> anyhow::Result<BTreeSet<String>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("replied_message_ids SQLite mutex poisoned"))?;
+        let mut stmt = conn.prepare(
+            "SELECT message_id FROM replied_message_ids \
+             WHERE account_did = ?1 AND status = 'sent' \
+             ORDER BY message_id ASC",
+        )?;
+        let rows = stmt.query_map(params![account_did], |row| row.get::<_, String>(0))?;
+        let mut out = BTreeSet::new();
+        for row in rows {
+            out.insert(row?);
+        }
+        Ok(out)
+    }
+}
+
 /// Clean-slate federated `BIRDaemon` bot (`G3`).
 pub struct FederatedBirdBot {
     config: FederatedBotConfig,
@@ -968,7 +1229,9 @@ pub struct FederatedBirdBot {
     transport: Arc<BirdPlatformTransport>,
     responder: Arc<dyn BotLlmResponder>,
     enrollment: EnrollmentReceipt,
-    replied_message_ids: Mutex<std::collections::HashSet<String>>,
+    replied_store: RepliedMessageStore,
+    boot_id: String,
+    ignored_account_dids: RwLock<BTreeSet<String>>,
 }
 
 impl FederatedBirdBot {
@@ -995,11 +1258,12 @@ impl FederatedBirdBot {
     }
 
     fn open_and_enroll_with_policy(
-        config: FederatedBotConfig,
+        mut config: FederatedBotConfig,
         responder: Arc<dyn BotLlmResponder>,
         pds_oauth: Option<String>,
         allow_test_loopback: bool,
     ) -> anyhow::Result<Self> {
+        config.bot_did = canonical_account_did(&config.bot_did)?;
         let precheck = evaluate_spaces_eligibility(&SpacesEligibilityInput {
             account_did: config.bot_did.clone(),
             pds_endpoint: config.pds_endpoint.clone(),
@@ -1013,6 +1277,8 @@ impl FederatedBirdBot {
             );
         }
 
+        std::fs::create_dir_all(&config.storage_root)?;
+        let replied_store = RepliedMessageStore::open(&config.storage_root)?;
         let keystore = Arc::new(BirdKeyStore::new(&config.storage_root)?);
         let transport = Arc::new(BirdPlatformTransport::with_identity_policy(
             config.pds_endpoint.clone(),
@@ -1040,6 +1306,8 @@ impl FederatedBirdBot {
             Some(observer),
         )?;
         let enrollment = client.enroll_device(&config.granted_oauth_scopes)?;
+        let mut ignored = BTreeSet::new();
+        ignored.insert(client.account_did().to_string());
 
         Ok(Self {
             config,
@@ -1047,12 +1315,75 @@ impl FederatedBirdBot {
             transport,
             responder,
             enrollment,
-            replied_message_ids: Mutex::new(std::collections::HashSet::new()),
+            replied_store,
+            boot_id: uuid::Uuid::new_v4().to_string(),
+            ignored_account_dids: RwLock::new(ignored),
         })
     }
 
     pub fn set_pds_oauth_token(&self, pds_oauth: Option<String>) -> Result<(), MLSError> {
         self.transport.set_pds_oauth_token(pds_oauth)
+    }
+
+    /// Register additional sibling/admin account DIDs (bare `did:...` or `did:...#deviceId`) whose
+    /// messages across all devices are suppressed as self/admin traffic and never forwarded to the
+    /// LLM responder.
+    pub fn add_ignored_account_dids<I, S>(&self, dids: I) -> anyhow::Result<()>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut normalized = Vec::new();
+        for raw in dids {
+            let trimmed = raw.as_ref().trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            normalized.push(canonical_account_did(trimmed)?);
+        }
+        let mut guard = self
+            .ignored_account_dids
+            .write()
+            .map_err(|_| anyhow::anyhow!("ignored_account_dids lock poisoned"))?;
+        guard.extend(normalized);
+        Ok(())
+    }
+
+    /// Return `true` when `sender_did` (bare or `did#deviceId`) belongs to the bot's own account,
+    /// any registered sibling/admin account, or is malformed/empty.
+    pub fn is_ignored_sender(&self, sender_did: &str) -> bool {
+        let bare = strip_did_fragment(sender_did);
+        if bare.is_empty() {
+            return true;
+        }
+        if is_same_account_did(bare, self.client.account_did()) {
+            return true;
+        }
+        let Ok(canonical) = canonical_account_did(bare) else {
+            return true;
+        };
+        match self.ignored_account_dids.read() {
+            Ok(guard) => guard.contains(&canonical),
+            Err(_) => true,
+        }
+    }
+
+    /// Return the path to the durable SQLite database storing `replied_message_ids`.
+    pub fn replied_state_db_path(&self) -> &Path {
+        self.replied_store.path()
+    }
+
+    /// Return `true` if `message_id` is durably recorded as replied (`status = 'sent'`) in SQLite
+    /// for this bot account.
+    pub fn has_replied_to_message(&self, message_id: &str) -> anyhow::Result<bool> {
+        self.replied_store
+            .is_sent(self.client.account_did(), message_id)
+    }
+
+    /// Return the sorted set of message IDs durably recorded as replied (`status = 'sent'`) in
+    /// SQLite for this bot account.
+    pub fn replied_message_ids(&self) -> anyhow::Result<BTreeSet<String>> {
+        self.replied_store.list_sent_ids(self.client.account_did())
     }
 
     pub fn account_did(&self) -> &str {
@@ -1141,29 +1472,28 @@ impl FederatedBirdBot {
             let sdk = Arc::clone(&self.client);
             let cid = convo.conversation_id.clone();
             let mut msgs =
-                tokio::task::spawn_blocking(move || sdk.list_messages(&cid, None, 50)).await??;
+                tokio::task::spawn_blocking(move || sdk.list_messages(&cid, None, 100)).await??;
             msgs.reverse();
             for msg in msgs {
-                if msg.is_own || msg.sender_did == self.client.account_did() {
+                if msg.is_own || self.is_ignored_sender(&msg.sender_did) {
                     continue;
                 }
+                if self
+                    .replied_store
+                    .is_sent(self.client.account_did(), &msg.message_id)?
                 {
-                    let guard = self
-                        .replied_message_ids
-                        .lock()
-                        .map_err(|_| anyhow::anyhow!("replied_message_ids mutex poisoned"))?;
-                    if guard.contains(&msg.message_id) {
-                        continue;
-                    }
+                    continue;
                 }
                 let text = extract_plaintext_body(&msg.plaintext_json);
                 if let Some(reply_row) = self
-                    .handle_incoming_group_text(&convo.conversation_id, &msg.sender_did, &text)
+                    .handle_incoming_message(
+                        &convo.conversation_id,
+                        &msg.message_id,
+                        &msg.sender_did,
+                        &text,
+                    )
                     .await?
                 {
-                    if let Ok(mut guard) = self.replied_message_ids.lock() {
-                        guard.insert(msg.message_id.clone());
-                    }
                     sent_replies.push(reply_row);
                 }
             }
@@ -1172,7 +1502,7 @@ impl FederatedBirdBot {
     }
 
     fn should_reply_to(&self, sender_did: &str, text: &str) -> bool {
-        if sender_did == self.client.account_did() {
+        if self.is_ignored_sender(sender_did) {
             return false;
         }
         if self.config.reply_to_all_messages {
@@ -1184,8 +1514,124 @@ impl FederatedBirdBot {
             || lower_text.contains(&self.client.account_did().to_ascii_lowercase())
     }
 
-    /// Process an inbound decrypted group/DM text message, generating an LLM reply and
-    /// encrypting + sending an `MLS_256_XWING` reply message when addressed to the bot.
+    async fn message_present_locally(
+        &self,
+        conversation_id: &str,
+        target_message_id: &str,
+    ) -> anyhow::Result<bool> {
+        let sdk = Arc::clone(&self.client);
+        let cid = conversation_id.to_string();
+        let target = target_message_id.to_string();
+        let found = tokio::task::spawn_blocking(move || -> Result<bool, MLSError> {
+            let rows = sdk.list_messages(&cid, None, 200)?;
+            Ok(rows.iter().any(|m| m.message_id == target))
+        })
+        .await??;
+        Ok(found)
+    }
+
+    /// Process an inbound decrypted message identified by `message_id`, durably claiming and
+    /// recording `message_id` in SQLite so daemon restarts and crash-recovery ticks never send
+    /// duplicate replies.
+    pub async fn handle_incoming_message(
+        &self,
+        conversation_id: &str,
+        message_id: &str,
+        sender_did: &str,
+        text: &str,
+    ) -> anyhow::Result<Option<MessageRow>> {
+        let message_id = message_id.trim();
+        if message_id.is_empty() {
+            anyhow::bail!("incoming message_id must not be empty");
+        }
+        if !self.should_reply_to(sender_did, text) {
+            return Ok(None);
+        }
+
+        let account_did = self.client.account_did().to_string();
+        let reply_message_id = match self.replied_store.claim_for_reply(
+            &account_did,
+            conversation_id,
+            message_id,
+            &self.boot_id,
+        )? {
+            ReplyClaim::AlreadySent | ReplyClaim::InFlightCurrentBoot => return Ok(None),
+            ReplyClaim::RecoverPending { reply_message_id } => {
+                if self
+                    .message_present_locally(conversation_id, &reply_message_id)
+                    .await?
+                {
+                    self.replied_store.mark_sent(
+                        &account_did,
+                        conversation_id,
+                        message_id,
+                        &reply_message_id,
+                        &self.boot_id,
+                    )?;
+                    return Ok(None);
+                }
+                reply_message_id
+            }
+            ReplyClaim::Claimed { reply_message_id } => reply_message_id,
+        };
+
+        let bare_sender_did = strip_did_fragment(sender_did);
+        let mut reply = match self.responder.generate_reply(bare_sender_did, text).await {
+            Ok(reply) => reply,
+            Err(error) => {
+                let _ = self
+                    .replied_store
+                    .release_pending(&account_did, message_id, &self.boot_id);
+                return Err(error);
+            }
+        };
+        let max_chars = self.config.max_reply_characters as usize;
+        if max_chars > 0 && reply.chars().count() > max_chars {
+            reply = reply.chars().take(max_chars).collect();
+        }
+
+        let sdk = Arc::clone(&self.client);
+        let cid = conversation_id.to_string();
+        let send_id = reply_message_id.clone();
+        let send_res =
+            tokio::task::spawn_blocking(move || sdk.send_message(&cid, &send_id, &reply)).await?;
+        match send_res {
+            Ok(row) => {
+                self.replied_store.mark_sent(
+                    &account_did,
+                    conversation_id,
+                    message_id,
+                    &row.message_id,
+                    &self.boot_id,
+                )?;
+                Ok(Some(row))
+            }
+            Err(send_err) => {
+                if self
+                    .message_present_locally(conversation_id, &reply_message_id)
+                    .await
+                    .unwrap_or(false)
+                {
+                    let _ = self.replied_store.mark_sent(
+                        &account_did,
+                        conversation_id,
+                        message_id,
+                        &reply_message_id,
+                        &self.boot_id,
+                    );
+                } else {
+                    let _ =
+                        self.replied_store
+                            .release_pending(&account_did, message_id, &self.boot_id);
+                }
+                Err(send_err.into())
+            }
+        }
+    }
+
+    /// Process an inbound decrypted group/DM text message without an explicit envelope ID,
+    /// generating an LLM reply and encrypting + sending an `MLS_256_XWING` reply message when
+    /// addressed to the bot.
     pub async fn handle_incoming_group_text(
         &self,
         conversation_id: &str,
@@ -1196,7 +1642,8 @@ impl FederatedBirdBot {
             return Ok(None);
         }
 
-        let mut reply = self.responder.generate_reply(sender_did, text).await?;
+        let bare_sender_did = strip_did_fragment(sender_did);
+        let mut reply = self.responder.generate_reply(bare_sender_did, text).await?;
         let max_chars = self.config.max_reply_characters as usize;
         if max_chars > 0 && reply.chars().count() > max_chars {
             reply = reply.chars().take(max_chars).collect();

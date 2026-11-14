@@ -12,7 +12,7 @@ test-support = []
 [dependencies]
 # Unified clean-slate MLS + Labyrinth SDK (`G2`, `G3`, `I15`, `I16`)
 catbird_mls = { path = "../catbird-mls" }
-catbird-atproto = { path = "../catbird-atproto" }
+catbird-atproto = { path = "../../dec1-w0/wave1-catbird-atproto" }
 
 # Async runtime & HTTP client (LLM + direct federated mls-ds / PDS XRPC calls; zero Nest per G3)
 tokio = { version = "1", features = ["full"] }
@@ -41,6 +41,12 @@ futures-util = "0.3"
 dotenvy = "0.15"
 url = "2"
 dirs = "7"
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+rusqlite = { version = "=0.37.0", default-features = false, features = ["bundled-sqlcipher"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+rusqlite = { version = "=0.37.0", default-features = false, features = ["bundled-sqlcipher-vendored-openssl"] }
 
 [dev-dependencies]
 tempfile = "3"
