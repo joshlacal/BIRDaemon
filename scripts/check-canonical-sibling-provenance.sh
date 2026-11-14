@@ -72,15 +72,15 @@ if [[ "$package_source" == "path" ]]; then
   fi
 
   if [[ -d "$sibling_root/.jj" ]] && command -v jj >/dev/null 2>&1; then
-    status_output=$(cd "$sibling_root" && jj st)
+    status_output=$(cd "$sibling_root" && jj --ignore-working-copy st)
     if ! grep -Fq 'The working copy has no changes.' <<<"$status_output"; then
       printf 'catbird-mls sibling is dirty or conflicted: %s\n%s\n' "$sibling_root" "$status_output" >&2
       exit 1
     fi
 
-    actual_child=$(cd "$sibling_root" && jj log -r '@' --no-graph -T 'commit_id')
-    actual_parent=$(cd "$sibling_root" && jj log -r '@-' --no-graph -T 'commit_id')
-    actual_tree=$(cd "$sibling_root" && jj debug object commit "$actual_child" | awk '/TreeId\(/ { getline; gsub(/[",[:space:]]/, ""); print; exit }')
+    actual_child=$(cd "$sibling_root" && jj --ignore-working-copy log -r '@' --no-graph -T 'commit_id')
+    actual_parent=$(cd "$sibling_root" && jj --ignore-working-copy log -r '@-' --no-graph -T 'commit_id')
+    actual_tree=$(cd "$sibling_root" && jj --ignore-working-copy debug object commit "$actual_child" | awk '/TreeId\(/ { getline; gsub(/[",[:space:]]/, ""); print; exit }')
 
     if [[ "$actual_child" != "$expected_child" || "$actual_parent" != "$expected_commit" || "$actual_tree" != "$expected_tree" ]]; then
       printf 'catbird-mls provenance mismatch\nexpected child: %s\nactual child:   %s\nexpected parent: %s\nactual parent:   %s\nexpected tree:   %s\nactual tree:     %s\n' \
