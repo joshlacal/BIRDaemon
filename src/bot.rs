@@ -1057,7 +1057,14 @@ impl RepliedMessageStore {
                  PRIMARY KEY (account_did, message_id)\n\
              ) STRICT;\n\
              CREATE INDEX IF NOT EXISTS idx_replied_message_ids_convo\n\
-                 ON replied_message_ids (account_did, conversation_id, updated_at_ms DESC);",
+                 ON replied_message_ids (account_did, conversation_id, updated_at_ms DESC);\n\
+             CREATE TABLE IF NOT EXISTS conversation_watermarks (\n\
+                 account_did     TEXT NOT NULL,\n\
+                 conversation_id TEXT NOT NULL,\n\
+                 high_water_seq  INTEGER NOT NULL,\n\
+                 updated_at_ms   INTEGER NOT NULL,\n\
+                 PRIMARY KEY (account_did, conversation_id)\n\
+             ) STRICT;",
         )?;
         Ok(Self {
             db_path,
@@ -1220,6 +1227,86 @@ impl RepliedMessageStore {
         }
         Ok(out)
     }
+
+    fn has_pending_claim(&self, account_did: &str, message_id: &str) -> anyhow::Result<bool> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("replied_message_ids SQLite mutex poisoned"))?;
+        let present: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM replied_message_ids \
+                 WHERE account_did = ?1 AND message_id = ?2 AND status = 'pending' \
+                 LIMIT 1",
+                params![account_did, message_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(present.is_some())
+    }
+
+    fn watermark(&self, account_did: &str, conversation_id: &str) -> anyhow::Result<Option<i64>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("replied_message_ids SQLite mutex poisoned"))?;
+        let seq = conn
+            .query_row(
+                "SELECT high_water_seq FROM conversation_watermarks \
+                 WHERE account_did = ?1 AND conversation_id = ?2",
+                params![account_did, conversation_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?;
+        Ok(seq)
+    }
+
+    fn seed_watermark_if_absent(
+        &self,
+        account_did: &str,
+        conversation_id: &str,
+        high_water_seq: i64,
+    ) -> anyhow::Result<bool> {
+        let now_ms = unix_now_ms();
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("replied_message_ids SQLite mutex poisoned"))?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
+            "INSERT OR IGNORE INTO conversation_watermarks \
+             (account_did, conversation_id, high_water_seq, updated_at_ms) \
+             VALUES (?1, ?2, ?3, ?4)",
+            params![account_did, conversation_id, high_water_seq, now_ms],
+        )?;
+        tx.commit()?;
+        Ok(changed > 0)
+    }
+
+    fn advance_watermark(
+        &self,
+        account_did: &str,
+        conversation_id: &str,
+        seq: i64,
+    ) -> anyhow::Result<()> {
+        let now_ms = unix_now_ms();
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("replied_message_ids SQLite mutex poisoned"))?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO conversation_watermarks \
+             (account_did, conversation_id, high_water_seq, updated_at_ms) \
+             VALUES (?1, ?2, ?3, ?4) \
+             ON CONFLICT(account_did, conversation_id) DO UPDATE SET \
+                 high_water_seq = MAX(conversation_watermarks.high_water_seq, excluded.high_water_seq), \
+                 updated_at_ms = excluded.updated_at_ms",
+            params![account_did, conversation_id, seq, now_ms],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
 }
 
 /// Clean-slate federated `BIRDaemon` bot (`G3`).
@@ -1306,8 +1393,23 @@ impl FederatedBirdBot {
             Some(observer),
         )?;
         let enrollment = client.enroll_device(&config.granted_oauth_scopes)?;
+        let account_did = client.account_did().to_string();
+        for existing_convo in client.list_conversations(None, 200)? {
+            let local_max_seq = client
+                .list_messages(&existing_convo.conversation_id, None, 200)?
+                .iter()
+                .map(|m| m.seq)
+                .max()
+                .unwrap_or(0)
+                .max(existing_convo.last_seq);
+            replied_store.seed_watermark_if_absent(
+                &account_did,
+                &existing_convo.conversation_id,
+                local_max_seq,
+            )?;
+        }
         let mut ignored = BTreeSet::new();
-        ignored.insert(client.account_did().to_string());
+        ignored.insert(account_did);
 
         Ok(Self {
             config,
@@ -1467,6 +1569,13 @@ impl FederatedBirdBot {
             })
             .await??;
 
+        const COLD_START_SENTINEL: &str = "__cold_start_complete__";
+        let account_did = self.client.account_did().to_string();
+        let cold_boot_sync = self
+            .replied_store
+            .watermark(&account_did, COLD_START_SENTINEL)?
+            .is_none();
+
         let mut sent_replies = Vec::new();
         for convo in convos {
             let sdk = Arc::clone(&self.client);
@@ -1474,14 +1583,61 @@ impl FederatedBirdBot {
             let mut msgs =
                 tokio::task::spawn_blocking(move || sdk.list_messages(&cid, None, 100)).await??;
             msgs.reverse();
+            let observed_max_seq = msgs
+                .iter()
+                .map(|m| m.seq)
+                .max()
+                .unwrap_or(0)
+                .max(convo.last_seq);
+
+            let existing_wm = self
+                .replied_store
+                .watermark(&account_did, &convo.conversation_id)?;
+            if existing_wm.is_none() && cold_boot_sync {
+                // Cold-start / Labyrinth backfill guard (`B12`): seed high-water `seq` without
+                // mass-replying to historical `@mention` messages when `replied_store` has no
+                // watermark for this conversation yet.
+                self.replied_store.seed_watermark_if_absent(
+                    &account_did,
+                    &convo.conversation_id,
+                    observed_max_seq,
+                )?;
+                continue;
+            }
+            let watermark = match existing_wm {
+                Some(wm) => wm,
+                None => {
+                    self.replied_store.seed_watermark_if_absent(
+                        &account_did,
+                        &convo.conversation_id,
+                        0,
+                    )?;
+                    0
+                }
+            };
+
             for msg in msgs {
-                if msg.is_own || self.is_ignored_sender(&msg.sender_did) {
+                if msg.seq <= watermark
+                    && !self
+                        .replied_store
+                        .has_pending_claim(&account_did, &msg.message_id)?
+                {
                     continue;
                 }
-                if self
-                    .replied_store
-                    .is_sent(self.client.account_did(), &msg.message_id)?
-                {
+                if msg.is_own || self.is_ignored_sender(&msg.sender_did) {
+                    self.replied_store.advance_watermark(
+                        &account_did,
+                        &convo.conversation_id,
+                        msg.seq,
+                    )?;
+                    continue;
+                }
+                if self.replied_store.is_sent(&account_did, &msg.message_id)? {
+                    self.replied_store.advance_watermark(
+                        &account_did,
+                        &convo.conversation_id,
+                        msg.seq,
+                    )?;
                     continue;
                 }
                 let text = extract_plaintext_body(&msg.plaintext_json);
@@ -1496,9 +1652,23 @@ impl FederatedBirdBot {
                 {
                     sent_replies.push(reply_row);
                 }
+                self.replied_store.advance_watermark(
+                    &account_did,
+                    &convo.conversation_id,
+                    msg.seq,
+                )?;
             }
         }
+        if cold_boot_sync {
+            self.replied_store
+                .seed_watermark_if_absent(&account_did, COLD_START_SENTINEL, 1)?;
+        }
         Ok(sent_replies)
+    }
+
+    pub fn conversation_watermark(&self, conversation_id: &str) -> anyhow::Result<Option<i64>> {
+        self.replied_store
+            .watermark(self.client.account_did(), conversation_id)
     }
 
     fn should_reply_to(&self, sender_did: &str, text: &str) -> bool {

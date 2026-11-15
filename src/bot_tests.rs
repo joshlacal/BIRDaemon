@@ -2205,3 +2205,265 @@ async fn birdaemon_suppresses_multidevice_did_fragment_self_sends_from_sibling_b
         vec![format!("{ALICE_DID}:hello from real peer device")]
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn birdaemon_cold_start_seeds_high_water_seq_and_suppresses_historical_mention_storm() {
+    const DS_DID: &str = "did:web:coldstartds.catbird.test";
+    const ALICE_DID: &str = "did:plc:alicecoldstartpeer2345aa";
+    const BOT_DID: &str = "did:plc:birdaemoncoldstart2345bb";
+
+    let (base_url, _ds_state) = spawn_local_live_ds_server(DS_DID).await;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let bot_root = tmp.path().join("bot-cold");
+    let bot_device_id = uuid::Uuid::new_v4().to_string();
+    let scopes: Vec<String> = REQUIRED_LABYRINTH_OAUTH_SCOPES
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+
+    // 1. Pre-enroll the bot's MLS leaf via raw `CatbirdMlsClient` (before `FederatedBirdBot` /
+    //    `replied_message_ids.sqlite3` exists) and join a group where Alice posts 3 historical
+    //    `@bird.catbird.blue` mentions while the bot daemon is offline.
+    std::fs::create_dir_all(&bot_root).unwrap();
+    let pre_ks = Arc::new(BirdKeyStore::new(&bot_root).expect("pre bot keystore"));
+    let pre_transport = Arc::new(
+        BirdPlatformTransport::with_identity_for_test(
+            base_url.clone(),
+            base_url.clone(),
+            BOT_DID.to_string(),
+            DS_DID.to_string(),
+        )
+        .unwrap(),
+    );
+    pre_transport
+        .set_pds_oauth_token(Some(BOT_DID.to_string()))
+        .unwrap();
+    let pre_bot_sdk = CatbirdMlsClient::open(
+        CatbirdMlsClientConfig {
+            storage_root: bot_root.to_string_lossy().to_string(),
+            account_did: BOT_DID.to_string(),
+            device_id: bot_device_id.clone(),
+            home_ds_did: DS_DID.to_string(),
+            home_ds_endpoint: base_url.clone(),
+            pds_endpoint: base_url.clone(),
+        },
+        pre_ks,
+        pre_transport as Arc<dyn PlatformTransport>,
+        None,
+    )
+    .expect("open pre_bot_sdk");
+    {
+        let sdk = Arc::clone(&pre_bot_sdk);
+        let sc = scopes.clone();
+        tokio::task::spawn_blocking(move || sdk.enroll_device(&sc))
+            .await
+            .unwrap()
+            .expect("enroll pre_bot_sdk");
+    }
+
+    let alice_dir = tmp.path().join("alice-cold");
+    let alice_ks = Arc::new(BirdKeyStore::new(&alice_dir).expect("alice keystore"));
+    let alice_transport = Arc::new(
+        BirdPlatformTransport::with_identity_for_test(
+            base_url.clone(),
+            base_url.clone(),
+            ALICE_DID.to_string(),
+            DS_DID.to_string(),
+        )
+        .unwrap(),
+    );
+    alice_transport
+        .set_pds_oauth_token(Some(ALICE_DID.to_string()))
+        .unwrap();
+    let alice = CatbirdMlsClient::open(
+        CatbirdMlsClientConfig {
+            storage_root: alice_dir.to_string_lossy().to_string(),
+            account_did: ALICE_DID.to_string(),
+            device_id: uuid::Uuid::new_v4().to_string(),
+            home_ds_did: DS_DID.to_string(),
+            home_ds_endpoint: base_url.clone(),
+            pds_endpoint: base_url.clone(),
+        },
+        alice_ks,
+        alice_transport as Arc<dyn PlatformTransport>,
+        None,
+    )
+    .expect("open alice");
+    {
+        let alice_cl = Arc::clone(&alice);
+        let sc = scopes.clone();
+        tokio::task::spawn_blocking(move || alice_cl.enroll_device(&sc))
+            .await
+            .unwrap()
+            .expect("enroll alice");
+    }
+
+    let convo_id = uuid::Uuid::new_v4().to_string();
+    {
+        let alice_cl = Arc::clone(&alice);
+        let cid = convo_id.clone();
+        tokio::task::spawn_blocking(move || {
+            alice_cl.create_group(
+                &cid,
+                DS_DID,
+                vec![BOT_DID.to_string()],
+                Some("Historical Archive Room".to_string()),
+                None,
+            )
+        })
+        .await
+        .unwrap()
+        .expect("alice create_group");
+    }
+    // Pre-bot accepts invite so Alice can post Welcome + 3 historical `@mention` messages on DS
+    // BEFORE `FederatedBirdBot` cold-boots!
+    {
+        let sdk = Arc::clone(&pre_bot_sdk);
+        tokio::task::spawn_blocking(move || -> Result<(), catbird_mls::MLSError> {
+            let _ = sdk.sync();
+            for req in sdk.list_requests(Some("pending"))? {
+                sdk.accept_direct_request(&req.request_id)?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap()
+        .expect("pre_bot accept invite");
+    }
+    drop(pre_bot_sdk);
+
+    {
+        let alice_cl = Arc::clone(&alice);
+        let cid = convo_id.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), catbird_mls::MLSError> {
+            alice_cl.sync()?;
+            for idx in 1..=3 {
+                alice_cl.send_message(
+                    &cid,
+                    &uuid::Uuid::new_v4().to_string(),
+                    &format!("historical #{idx} hey @bird.catbird.blue from archive"),
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap()
+        .expect("alice fulfill welcome and send 3 historical mentions");
+    }
+
+    let make_bot_cfg = || FederatedBotConfig {
+        storage_root: bot_root.clone(),
+        bot_did: BOT_DID.to_string(),
+        bot_handle: "bird.catbird.blue".to_string(),
+        device_id: bot_device_id.clone(),
+        home_ds_did: DS_DID.to_string(),
+        home_ds_endpoint: base_url.clone(),
+        pds_endpoint: base_url.clone(),
+        pds_supports_spaces: true,
+        granted_oauth_scopes: scopes.clone(),
+        accept_chat_requests: true,
+        reply_to_all_messages: false,
+        max_reply_characters: 280,
+    };
+
+    // 2. Cold boot `FederatedBirdBot` with a brand-new `replied_message_ids.sqlite3`:
+    //    `sync_and_reply()` decrypts the 3 historical `@mention` messages from DS, seeds the
+    //    high-water `seq` watermark, and MUST send 0 replies and make 0 LLM calls (`B12`).
+    let responder_cold = Arc::new(EchoResponder {
+        seen_prompts: Mutex::new(Vec::new()),
+    });
+    let bot_cold = FederatedBirdBot::open_and_enroll_with_pds_token_for_test(
+        make_bot_cfg(),
+        responder_cold.clone(),
+        Some(BOT_DID.to_string()),
+    )
+    .expect("open cold-boot FederatedBirdBot");
+
+    let cold_replies = bot_cold
+        .sync_and_reply()
+        .await
+        .expect("cold-boot sync_and_reply");
+    assert!(
+        cold_replies.is_empty(),
+        "cold boot must suppress mass-replying to historical @mention messages"
+    );
+    assert!(
+        responder_cold.seen_prompts.lock().unwrap().is_empty(),
+        "cold boot must invoke 0 LLM calls on historical messages"
+    );
+    let decrypted_hist = bot_cold
+        .list_messages(&convo_id, 20)
+        .expect("list decrypted historical messages");
+    assert_eq!(decrypted_hist.len(), 3);
+    let hist_max_seq = decrypted_hist.iter().map(|m| m.seq).max().unwrap();
+    assert_eq!(
+        bot_cold.conversation_watermark(&convo_id).unwrap(),
+        Some(hist_max_seq),
+        "cold boot must persist high-water seq watermark in SQLite"
+    );
+
+    // 3. Also verify open-time watermark seeding if `replied_message_ids.sqlite3` is wiped/fresh
+    //    over an already-decrypted local SQLCipher DB.
+    let replied_db = bot_cold.replied_state_db_path().to_path_buf();
+    drop(bot_cold);
+    let trash_dir = tmp.path().join("_trash");
+    std::fs::create_dir_all(&trash_dir).unwrap();
+    for suffix in ["", "-wal", "-shm"] {
+        let p = std::path::PathBuf::from(format!("{}{suffix}", replied_db.display()));
+        if p.exists() {
+            std::fs::rename(&p, trash_dir.join(p.file_name().unwrap())).unwrap();
+        }
+    }
+
+    let responder_reseed = Arc::new(EchoResponder {
+        seen_prompts: Mutex::new(Vec::new()),
+    });
+    let bot_reseed = FederatedBirdBot::open_and_enroll_with_pds_token_for_test(
+        make_bot_cfg(),
+        responder_reseed.clone(),
+        Some(BOT_DID.to_string()),
+    )
+    .expect("reopen bot after replied_store reset");
+    assert_eq!(
+        bot_reseed.conversation_watermark(&convo_id).unwrap(),
+        Some(hist_max_seq)
+    );
+    assert!(bot_reseed.sync_and_reply().await.unwrap().is_empty());
+    assert!(responder_reseed.seen_prompts.lock().unwrap().is_empty());
+
+    // 4. Subsequent NEW live `@mention` (`seq > high_water_seq`) IS answered once and advances
+    //    the conversation watermark.
+    {
+        let alice_cl = Arc::clone(&alice);
+        let cid = convo_id.clone();
+        tokio::task::spawn_blocking(move || {
+            alice_cl.send_message(
+                &cid,
+                &uuid::Uuid::new_v4().to_string(),
+                "live #4 hey @bird.catbird.blue after cold boot",
+            )
+        })
+        .await
+        .unwrap()
+        .expect("alice send live #4");
+    }
+
+    let live_replies = bot_reseed
+        .sync_and_reply()
+        .await
+        .expect("bot reply to live #4");
+    assert_eq!(live_replies.len(), 1);
+    assert_eq!(
+        responder_reseed.seen_prompts.lock().unwrap().clone(),
+        vec![format!(
+            "{ALICE_DID}:live #4 hey @bird.catbird.blue after cold boot"
+        )]
+    );
+    assert!(
+        bot_reseed
+            .conversation_watermark(&convo_id)
+            .unwrap()
+            .unwrap()
+            > hist_max_seq
+    );
+}
