@@ -5,6 +5,10 @@ use crate::bot::{
     canonical_account_did, is_same_account_did, strip_did_fragment, BirdKeyStore,
     BirdPlatformTransport, BotLlmResponder, FederatedBirdBot, FederatedBotConfig,
 };
+use atproto_spaces::{
+    kem::{encode_p256_did_key, P256SecretKey},
+    tokens::SpaceSigningKey,
+};
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
 use catbird_mls::client::{
@@ -14,6 +18,7 @@ use catbird_mls::client::{
 use labyrinth_protocol::receipt::{sign_sequencer_receipt, SequencerReceiptPayload};
 use p256::ecdsa::SigningKey as P256SigningKey;
 use serde_json::{json, Value};
+use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -220,6 +225,47 @@ fn service_auth_jwt(issuer: &str, audience: &str, lxm: &str, expiry: i64) -> Str
     }))
 }
 
+fn did_p256_secret(did: &str) -> P256SecretKey {
+    for attempt in 0u32..128 {
+        let mut hash = Sha256::new();
+        hash.update(b"bird-daemon-test-did-atproto-key\0");
+        hash.update(did.as_bytes());
+        hash.update(attempt.to_be_bytes());
+        if let Ok(secret) = P256SecretKey::from_slice(&hash.finalize()) {
+            return secret;
+        }
+    }
+    panic!("fixture DID P-256 key derivation exhausted");
+}
+
+fn did_doc_with_atproto_key(did: &str, base_url: &str) -> Value {
+    let multibase = encode_p256_did_key(&did_p256_secret(did).public_key())
+        .strip_prefix("did:key:")
+        .expect("did:key prefix")
+        .to_string();
+    json!({
+        "id": did,
+        "verificationMethod": [{
+            "id": format!("{did}#atproto"),
+            "type": "Multikey",
+            "controller": did,
+            "publicKeyMultibase": multibase,
+        }],
+        "service": [{
+            "id": format!("{did}#atproto_pds"),
+            "type": "AtprotoPersonalDataServer",
+            "serviceEndpoint": base_url,
+        }],
+    })
+}
+
+fn record_cid_and_dagcbor(val: &Value) -> (String, Vec<u8>) {
+    let (cid, dagcbor) =
+        catbird_mls::labyrinth::repo_proof::encode_atproto_json_record_dagcbor(val)
+            .expect("encode canonical ATProto DAG-CBOR record");
+    (cid.to_string(), dagcbor)
+}
+
 fn handle_ds_http(
     state: &Mutex<LocalLiveDsState>,
     ds_did: &str,
@@ -259,19 +305,21 @@ fn handle_ds_http(
         return (200, g.receipt_jwk_did_doc(ds_did));
     }
 
+    if let Some(rest) = target
+        .split('?')
+        .next()
+        .and_then(|path| path.strip_prefix("/plc.directory/"))
+    {
+        let did = pct_decode(rest);
+        return (200, did_doc_with_atproto_key(&did, base_url));
+    }
+
     if target.contains("/xrpc/com.atproto.identity.resolveDid") {
         let did = q.get("did").cloned().unwrap_or_default();
         return (
             200,
             json!({
-                "didDoc": {
-                    "id": did,
-                    "service": [{
-                        "id": "#atproto_pds",
-                        "type": "AtprotoPersonalDataServer",
-                        "serviceEndpoint": base_url,
-                    }]
-                }
+                "didDoc": did_doc_with_atproto_key(&did, base_url)
             }),
         );
     }
@@ -303,6 +351,33 @@ fn handle_ds_http(
             json!({ "commit": { "rev": "3kzzzzzzzzzzz", "cid": "bafyreispace" } }),
         );
     }
+    if target.contains("/xrpc/com.atproto.repo.createRecord") {
+        let repo = body_json["repo"].as_str().unwrap_or_default().to_string();
+        let coll = body_json["collection"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        let rkey = body_json["rkey"]
+            .as_str()
+            .map(str::to_string)
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        if g.pds_records
+            .contains_key(&(repo.clone(), coll.clone(), rkey.clone()))
+        {
+            return (
+                400,
+                json!({ "error": "InvalidRequest", "message": "record already exists" }),
+            );
+        }
+        let rec_val = body_json["record"].clone();
+        let (cid, _) = record_cid_and_dagcbor(&rec_val);
+        g.pds_records
+            .insert((repo.clone(), coll.clone(), rkey.clone()), rec_val);
+        return (
+            200,
+            json!({ "uri": format!("at://{repo}/{coll}/{rkey}"), "cid": cid }),
+        );
+    }
     if target.contains("/xrpc/com.atproto.repo.putRecord") {
         let repo = body_json["repo"].as_str().unwrap_or_default().to_string();
         let coll = body_json["collection"]
@@ -310,14 +385,30 @@ fn handle_ds_http(
             .unwrap_or_default()
             .to_string();
         let rkey = body_json["rkey"].as_str().unwrap_or_default().to_string();
-        g.pds_records.insert(
-            (repo.clone(), coll.clone(), rkey.clone()),
-            body_json["record"].clone(),
-        );
+        let rec_val = body_json["record"].clone();
+        let (cid, _) = record_cid_and_dagcbor(&rec_val);
+        g.pds_records
+            .insert((repo.clone(), coll.clone(), rkey.clone()), rec_val);
         return (
             200,
-            json!({ "uri": format!("at://{repo}/{coll}/{rkey}"), "cid": "bafyreimock" }),
+            json!({ "uri": format!("at://{repo}/{coll}/{rkey}"), "cid": cid }),
         );
+    }
+    if target.contains("/xrpc/com.atproto.repo.getRecord") {
+        let repo = q.get("repo").cloned().unwrap_or_default();
+        let coll = q.get("collection").cloned().unwrap_or_default();
+        let rkey = q.get("rkey").cloned().unwrap_or_default();
+        if let Some(val) = g
+            .pds_records
+            .get(&(repo.clone(), coll.clone(), rkey.clone()))
+        {
+            let (cid, _) = record_cid_and_dagcbor(val);
+            return (
+                200,
+                json!({ "uri": format!("at://{repo}/{coll}/{rkey}"), "cid": cid, "value": val }),
+            );
+        }
+        return (404, json!({ "error": "RecordNotFound" }));
     }
     if target.contains("/xrpc/com.atproto.repo.listRecords") {
         let repo = q.get("repo").cloned().unwrap_or_default();
@@ -327,7 +418,8 @@ fn handle_ds_http(
             .iter()
             .filter(|((r, c, _), _)| r == &repo && c == &coll)
             .map(|((r, c, rk), val)| {
-                json!({ "uri": format!("at://{r}/{c}/{rk}"), "cid": "bafyreimock", "value": val })
+                let (cid, _) = record_cid_and_dagcbor(val);
+                json!({ "uri": format!("at://{r}/{c}/{rk}"), "cid": cid, "value": val })
             })
             .collect();
         return (200, json!({ "records": records }));
@@ -837,22 +929,61 @@ async fn spawn_local_live_ds_server(
                 });
                 let target = first_line.split_whitespace().nth(1).unwrap_or("/");
                 let body = &buf[hend..(hend + content_len).min(buf.len())];
-                let (status, resp_json) = handle_ds_http(
-                    &state_conn,
-                    ds_did,
-                    &base_conn,
-                    target,
-                    body,
-                    authorization.as_deref(),
-                );
-                let resp_bytes = serde_json::to_vec(&resp_json).unwrap();
+                let (status, content_type, resp_bytes) = if target
+                    .contains("/xrpc/com.atproto.sync.getRecord")
+                {
+                    let q = query_map(target);
+                    let did = q.get("did").cloned().unwrap_or_default();
+                    let coll = q.get("collection").cloned().unwrap_or_default();
+                    let rkey = q.get("rkey").cloned().unwrap_or_default();
+                    let stored = state_conn
+                        .lock()
+                        .unwrap()
+                        .pds_records
+                        .get(&(did.clone(), coll.clone(), rkey.clone()))
+                        .cloned();
+                    if let Some(val) = stored {
+                        let (_, dagcbor) = record_cid_and_dagcbor(&val);
+                        let signing_key =
+                            SpaceSigningKey::from_p256_secret(&did_p256_secret(&did), "#atproto");
+                        let (_, car_bytes) =
+                            catbird_mls::labyrinth::repo_proof::build_repo_proof_car_v1(
+                                &did,
+                                "3lb2zzzzzzzzz",
+                                &[(format!("{coll}/{rkey}"), dagcbor)],
+                                &signing_key,
+                            )
+                            .expect("build CARv1 proof");
+                        (200, "application/vnd.ipld.car", car_bytes)
+                    } else {
+                        (
+                            404,
+                            "application/json",
+                            serde_json::to_vec(&json!({ "error": "RecordNotFound" })).unwrap(),
+                        )
+                    }
+                } else {
+                    let (st, resp_json) = handle_ds_http(
+                        &state_conn,
+                        ds_did,
+                        &base_conn,
+                        target,
+                        body,
+                        authorization.as_deref(),
+                    );
+                    (
+                        st,
+                        "application/json",
+                        serde_json::to_vec(&resp_json).unwrap(),
+                    )
+                };
                 let reason = match status {
                     200 => "OK",
                     401 => "Unauthorized",
                     _ => "Error",
                 };
                 let hdr = format!(
-                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     resp_bytes.len()
                 );
                 let _ = stream.write_all(hdr.as_bytes()).await;
@@ -2402,8 +2533,9 @@ async fn birdaemon_cold_start_seeds_high_water_seq_and_suppresses_historical_men
         "cold boot must persist high-water seq watermark in SQLite"
     );
 
-    // 3. Also verify open-time watermark seeding if `replied_message_ids.sqlite3` is wiped/fresh
-    //    over an already-decrypted local SQLCipher DB.
+    // 3. Verify wiped/recreated `replied_message_ids.sqlite3` over an already-decrypted local
+    //    SQLCipher DB ALSO suppresses offline queued `@mention` messages sent while the daemon
+    //    was down (`seq > old_local_max_seq`, `B12` regression guard).
     let replied_db = bot_cold.replied_state_db_path().to_path_buf();
     drop(bot_cold);
     let trash_dir = tmp.path().join("_trash");
@@ -2413,6 +2545,27 @@ async fn birdaemon_cold_start_seeds_high_water_seq_and_suppresses_historical_men
         if p.exists() {
             std::fs::rename(&p, trash_dir.join(p.file_name().unwrap())).unwrap();
         }
+    }
+
+    // Alice queues 2 offline `@mention` messages on DS while `replied_message_ids.sqlite3` is
+    // absent (so `open_and_enroll` will pre-seed `hist_max_seq` from local SQLCipher before
+    // `sdk.sync()` pulls `#4` and `#5`).
+    {
+        let alice_cl = Arc::clone(&alice);
+        let cid = convo_id.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), catbird_mls::MLSError> {
+            for idx in 4..=5 {
+                alice_cl.send_message(
+                    &cid,
+                    &uuid::Uuid::new_v4().to_string(),
+                    &format!("offline #{idx} hey @bird.catbird.blue while replied_store wiped"),
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap()
+        .expect("alice send offline #4 and #5");
     }
 
     let responder_reseed = Arc::new(EchoResponder {
@@ -2428,10 +2581,21 @@ async fn birdaemon_cold_start_seeds_high_water_seq_and_suppresses_historical_men
         bot_reseed.conversation_watermark(&convo_id).unwrap(),
         Some(hist_max_seq)
     );
-    assert!(bot_reseed.sync_and_reply().await.unwrap().is_empty());
+    assert!(
+        bot_reseed.sync_and_reply().await.unwrap().is_empty(),
+        "first sync after replied_store wipe must suppress offline queued @mention storm"
+    );
     assert!(responder_reseed.seen_prompts.lock().unwrap().is_empty());
+    let offline_max_seq = bot_reseed
+        .conversation_watermark(&convo_id)
+        .unwrap()
+        .expect("watermark after offline cold sync");
+    assert!(
+        offline_max_seq > hist_max_seq,
+        "cold sync must advance watermark past offline queued messages ({offline_max_seq} <= {hist_max_seq})"
+    );
 
-    // 4. Subsequent NEW live `@mention` (`seq > high_water_seq`) IS answered once and advances
+    // 4. Subsequent NEW live `@mention` (`seq > offline_max_seq`) IS answered once and advances
     //    the conversation watermark.
     {
         let alice_cl = Arc::clone(&alice);
@@ -2440,23 +2604,23 @@ async fn birdaemon_cold_start_seeds_high_water_seq_and_suppresses_historical_men
             alice_cl.send_message(
                 &cid,
                 &uuid::Uuid::new_v4().to_string(),
-                "live #4 hey @bird.catbird.blue after cold boot",
+                "live #6 hey @bird.catbird.blue after cold boot",
             )
         })
         .await
         .unwrap()
-        .expect("alice send live #4");
+        .expect("alice send live #6");
     }
 
     let live_replies = bot_reseed
         .sync_and_reply()
         .await
-        .expect("bot reply to live #4");
+        .expect("bot reply to live #6");
     assert_eq!(live_replies.len(), 1);
     assert_eq!(
         responder_reseed.seen_prompts.lock().unwrap().clone(),
         vec![format!(
-            "{ALICE_DID}:live #4 hey @bird.catbird.blue after cold boot"
+            "{ALICE_DID}:live #6 hey @bird.catbird.blue after cold boot"
         )]
     );
     assert!(
@@ -2464,6 +2628,6 @@ async fn birdaemon_cold_start_seeds_high_water_seq_and_suppresses_historical_men
             .conversation_watermark(&convo_id)
             .unwrap()
             .unwrap()
-            > hist_max_seq
+            > offline_max_seq
     );
 }

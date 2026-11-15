@@ -11,7 +11,7 @@ test-support = []
 
 [dependencies]
 # Unified clean-slate MLS + Labyrinth SDK (`G2`, `G3`, `I15`, `I16`)
-catbird_mls = { path = "../catbird-mls" }
+catbird_mls = { path = "../y9b-catbird-mls" }
 catbird-atproto = { path = "../../dec1-w0/wave1-catbird-atproto" }
 
 # Async runtime & HTTP client (LLM + direct federated mls-ds / PDS XRPC calls; zero Nest per G3)
@@ -51,4 +51,5 @@ rusqlite = { version = "=0.37.0", default-features = false, features = ["bundled
 [dev-dependencies]
 tempfile = "3"
 p256 = { version = "0.13", features = ["ecdsa"] }
-labyrinth-protocol = { path = "../labyrinth/labyrinth-protocol" }
+labyrinth-protocol = { path = "../y9b-labyrinth/labyrinth-protocol" }
+atproto-spaces = { path = "../../dec1-w0/wave1-catbird-atproto/atproto-spaces", default-features = false }

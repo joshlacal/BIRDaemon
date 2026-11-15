@@ -689,8 +689,18 @@ impl BirdPlatformTransport {
 
 impl PlatformTransport for BirdPlatformTransport {
     fn execute_http(&self, request: PlatformHttpRequest) -> Result<PlatformHttpResponse, MLSError> {
-        let target = url::Url::parse(&request.url)
+        let mut target = url::Url::parse(&request.url)
             .map_err(|error| MLSError::invalid_input(format!("invalid outbound URL: {error}")))?;
+        if self.allow_test_loopback
+            && target.scheme() == "https"
+            && target.host_str() == Some("plc.directory")
+        {
+            let suffix = self.pds_base.path().trim_end_matches('/');
+            let mut rewritten = self.pds_base.clone();
+            rewritten.set_path(&format!("{suffix}/plc.directory{}", target.path()));
+            rewritten.set_query(target.query());
+            target = rewritten;
+        }
         let method = reqwest::Method::from_bytes(request.method.as_bytes())
             .map_err(|error| MLSError::invalid_input(format!("invalid HTTP method: {error}")))?;
         let is_pds_target = endpoint_contains(&self.pds_base, &target);
@@ -1590,20 +1600,31 @@ impl FederatedBirdBot {
                 .unwrap_or(0)
                 .max(convo.last_seq);
 
-            let existing_wm = self
-                .replied_store
-                .watermark(&account_did, &convo.conversation_id)?;
-            if existing_wm.is_none() && cold_boot_sync {
-                // Cold-start / Labyrinth backfill guard (`B12`): seed high-water `seq` without
-                // mass-replying to historical `@mention` messages when `replied_store` has no
-                // watermark for this conversation yet.
-                self.replied_store.seed_watermark_if_absent(
+            let mut has_any_pending_claim = false;
+            for m in &msgs {
+                if self
+                    .replied_store
+                    .has_pending_claim(&account_did, &m.message_id)?
+                {
+                    has_any_pending_claim = true;
+                    break;
+                }
+            }
+            if cold_boot_sync && !has_any_pending_claim {
+                // Cold-start / Labyrinth backfill / wiped-state-DB guard (`B12`): advance high-water
+                // `seq` past all historical + offline-queued `@mention` messages before
+                // `COLD_START_SENTINEL` is recorded, even when `open_and_enroll_with_policy` pre-seeded
+                // `old_local_max_seq` from an already-decrypted local SQLCipher DB.
+                self.replied_store.advance_watermark(
                     &account_did,
                     &convo.conversation_id,
                     observed_max_seq,
                 )?;
                 continue;
             }
+            let existing_wm = self
+                .replied_store
+                .watermark(&account_did, &convo.conversation_id)?;
             let watermark = match existing_wm {
                 Some(wm) => wm,
                 None => {

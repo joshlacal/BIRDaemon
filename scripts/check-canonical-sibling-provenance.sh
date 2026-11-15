@@ -20,6 +20,11 @@ manifest_value() {
   [[ -n "$value" ]] || { printf 'missing provenance value: %s\n' "$key" >&2; exit 1; }
   printf '%s' "$value"
 }
+manifest_value_optional() {
+  local key=$1 fallback=$2 value
+  value=$(awk -F= -v key="$key" '$1 == key { print substr($0, index($0, "=") + 1); exit }' "$manifest")
+  if [[ -n "$value" ]]; then printf '%s' "$value"; else printf '%s' "$fallback"; fi
+}
 expected_commit=$(manifest_value CATBIRD_MLS_COMMIT)
 expected_repository=$(manifest_value CATBIRD_MLS_REPOSITORY)
 expected_features=$(manifest_value CATBIRD_MLS_FEATURES_JSON)
@@ -60,7 +65,8 @@ package_source=$(jq -r '[.packages[] | select(.name == "catbird_mls")][0].source
 if [[ "$package_source" == "path" ]]; then
   expected_child=$(manifest_value CATBIRD_MLS_CHILD)
   expected_tree=$(manifest_value CATBIRD_MLS_TREE)
-  sibling_root="$repo_root/../catbird-mls"
+  sibling_rel=$(manifest_value_optional CATBIRD_MLS_SIBLING_DIR "../catbird-mls")
+  sibling_root="$repo_root/$sibling_rel"
   [[ -d "$sibling_root" ]] || { printf 'catbird-mls sibling not found: %s\n' "$sibling_root" >&2; exit 1; }
 
   resolved_mls_manifest=$(jq -er '[.packages[] | select(.name == "catbird_mls") | .manifest_path] | if length == 1 then .[0] else error("expected one catbird_mls package") end' "$metadata")
