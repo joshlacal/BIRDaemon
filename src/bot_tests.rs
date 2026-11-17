@@ -2461,6 +2461,46 @@ async fn birdaemon_cold_start_seeds_high_water_seq_and_suppresses_historical_men
         .unwrap()
         .expect("pre_bot accept invite");
     }
+    // Leave one locally-known conversation with an unverifiable next entry so the first daemon
+    // tick reports `SyncIncomplete` after still backfilling the healthy conversation.
+    let incomplete_convo_id = uuid::Uuid::new_v4().to_string();
+    {
+        let sdk = Arc::clone(&pre_bot_sdk);
+        let cid = incomplete_convo_id.clone();
+        tokio::task::spawn_blocking(move || {
+            sdk.create_group(
+                &cid,
+                DS_DID,
+                Vec::new(),
+                Some("Incomplete cold-start group".to_string()),
+                None,
+            )
+        })
+        .await
+        .unwrap()
+        .expect("create incomplete cold-start group");
+    }
+    {
+        let mut state = _ds_state.lock().unwrap();
+        let seq = state
+            .entries
+            .get(&incomplete_convo_id)
+            .map(Vec::len)
+            .unwrap_or(0) as u64
+            + 1;
+        state
+            .entries
+            .entry(incomplete_convo_id.clone())
+            .or_default()
+            .push(json!({
+                "$type": "blue.catbird.chat.defs#applicationEntry",
+                "entryId": uuid::Uuid::new_v4().to_string(),
+                "conversationId": incomplete_convo_id,
+                "seq": seq,
+                "signedRequest": {},
+                "receivedAt": "2026-11-16T00:00:00.000Z"
+            }));
+    }
     drop(pre_bot_sdk);
 
     {
@@ -2498,7 +2538,7 @@ async fn birdaemon_cold_start_seeds_high_water_seq_and_suppresses_historical_men
     };
 
     // 2. Cold boot `FederatedBirdBot` with a brand-new `replied_message_ids.sqlite3`:
-    //    `sync_and_reply()` decrypts the 3 historical `@mention` messages from DS, seeds the
+    //    `sync_and_reply()` decrypts the historical `@mention` messages from DS, seeds their
     //    high-water `seq` watermark, and MUST send 0 replies and make 0 LLM calls (`B12`).
     let responder_cold = Arc::new(EchoResponder {
         seen_prompts: Mutex::new(Vec::new()),
@@ -2522,10 +2562,54 @@ async fn birdaemon_cold_start_seeds_high_water_seq_and_suppresses_historical_men
         responder_cold.seen_prompts.lock().unwrap().is_empty(),
         "cold boot must invoke 0 LLM calls on historical messages"
     );
+    assert_eq!(
+        bot_cold
+            .conversation_watermark("__cold_start_complete__")
+            .unwrap(),
+        None,
+        "an incomplete cold-start sync must not durably mark backfill complete"
+    );
+
+    // Once the failed conversation is repaired, a message that arrived after the incomplete tick
+    // is still historical backfill and must not become a consumer-visible bot reply.
+    _ds_state
+        .lock()
+        .unwrap()
+        .entries
+        .get_mut(&incomplete_convo_id)
+        .expect("incomplete conversation entries")
+        .pop()
+        .expect("malformed entry");
+    {
+        let alice_cl = Arc::clone(&alice);
+        let cid = convo_id.clone();
+        tokio::task::spawn_blocking(move || {
+            alice_cl.send_message(
+                &cid,
+                &uuid::Uuid::new_v4().to_string(),
+                "historical after incomplete sync @bird.catbird.blue",
+            )
+        })
+        .await
+        .unwrap()
+        .expect("alice send during incomplete cold-start backfill");
+    }
+    assert!(
+        bot_cold.sync_and_reply().await.unwrap().is_empty(),
+        "completing cold-start backfill must suppress messages missed by the incomplete tick"
+    );
+    assert!(responder_cold.seen_prompts.lock().unwrap().is_empty());
+    assert_eq!(
+        bot_cold
+            .conversation_watermark("__cold_start_complete__")
+            .unwrap(),
+        Some(1),
+        "the sentinel must be durable only after a complete sync"
+    );
     let decrypted_hist = bot_cold
         .list_messages(&convo_id, 20)
         .expect("list decrypted historical messages");
-    assert_eq!(decrypted_hist.len(), 3);
+    assert_eq!(decrypted_hist.len(), 4);
     let hist_max_seq = decrypted_hist.iter().map(|m| m.seq).max().unwrap();
     assert_eq!(
         bot_cold.conversation_watermark(&convo_id).unwrap(),

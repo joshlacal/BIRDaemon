@@ -24,6 +24,39 @@ use rand::RngCore;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
 const SERVICE_AUTH_MAX_LIFETIME_SECONDS: i64 = 60;
+const CONVERSATION_PAGE_SIZE: u32 = 500;
+
+fn list_all_conversations(
+    client: &CatbirdMlsClient,
+) -> Result<Vec<ConversationRow>, MLSError> {
+    let mut conversations = Vec::new();
+    let mut before_updated_ms = None;
+    loop {
+        let page = client.list_conversations(before_updated_ms, CONVERSATION_PAGE_SIZE)?;
+        if page.len() < CONVERSATION_PAGE_SIZE as usize {
+            conversations.extend(page);
+            return Ok(conversations);
+        }
+
+        // The SDK cursor is timestamp-only and exclusive. Retain the boundary timestamp for the
+        // next page so conversations sharing it are not skipped.
+        let boundary = page
+            .last()
+            .expect("a full conversation page is non-empty")
+            .updated_at_ms;
+        let boundary_start = page.partition_point(|row| row.updated_at_ms > boundary);
+        if boundary_start == 0 {
+            return Err(MLSError::Internal(format!(
+                "conversation pagination cannot advance: at least {CONVERSATION_PAGE_SIZE} rows \
+                 share updated_at_ms {boundary}"
+            )));
+        }
+        conversations.extend(page.into_iter().take(boundary_start));
+        before_updated_ms = Some(boundary.checked_add(1).ok_or_else(|| {
+            MLSError::Internal("conversation pagination timestamp overflow".into())
+        })?);
+    }
+}
 
 /// Pluggable LLM responder trait for generating bot replies to `@mention` / DM messages.
 #[async_trait::async_trait]
@@ -1404,7 +1437,7 @@ impl FederatedBirdBot {
         )?;
         let enrollment = client.enroll_device(&config.granted_oauth_scopes)?;
         let account_did = client.account_did().to_string();
-        for existing_convo in client.list_conversations(None, 200)? {
+        for existing_convo in list_all_conversations(&client)? {
             let local_max_seq = client
                 .list_messages(&existing_convo.conversation_id, None, 200)?
                 .iter()
@@ -1560,22 +1593,22 @@ impl FederatedBirdBot {
     pub async fn sync_and_reply(&self) -> anyhow::Result<Vec<MessageRow>> {
         let sdk = Arc::clone(&self.client);
         let accept = self.config.accept_chat_requests;
-        let convos =
-            tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<ConversationRow>> {
-                if let Err(error) = sdk.sync() {
-                    match error {
-                        MLSError::SyncIncomplete { .. } => {
-                            tracing::warn!(%error, "MLS sync incomplete; processing verified conversations");
-                        }
-                        other => return Err(other.into()),
+        let (convos, sync_complete) =
+            tokio::task::spawn_blocking(move || -> anyhow::Result<(Vec<ConversationRow>, bool)> {
+                let sync_complete = match sdk.sync() {
+                    Ok(_) => true,
+                    Err(error @ MLSError::SyncIncomplete { .. }) => {
+                        tracing::warn!(%error, "MLS sync incomplete; processing verified conversations");
+                        false
                     }
-                }
+                    Err(other) => return Err(other.into()),
+                };
                 if accept {
                     for req in sdk.list_requests(Some("pending"))? {
                         sdk.accept_direct_request(&req.request_id)?;
                     }
                 }
-                Ok(sdk.list_conversations(None, 200)?)
+                Ok((list_all_conversations(&sdk)?, sync_complete))
             })
             .await??;
 
@@ -1680,7 +1713,7 @@ impl FederatedBirdBot {
                 )?;
             }
         }
-        if cold_boot_sync {
+        if cold_boot_sync && sync_complete {
             self.replied_store
                 .seed_watermark_if_absent(&account_did, COLD_START_SENTINEL, 1)?;
         }
