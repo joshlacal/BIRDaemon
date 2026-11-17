@@ -48,6 +48,8 @@ jobs:
         run: |
           rustup toolchain install 1.99.1 --profile minimal --component clippy,rustfmt
           rustup default 1.99.1
+          echo "RUSTC=$(rustup which --toolchain 1.99.1 rustc)" >> "$GITHUB_ENV"
+          echo "RUSTDOC=$(rustup which --toolchain 1.99.1 rustdoc)" >> "$GITHUB_ENV"
           rustc --version --verbose
           cargo --version
       - name: Verify immutable core and locked feature provenance

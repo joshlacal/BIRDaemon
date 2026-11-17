@@ -25,12 +25,15 @@ manifest_value_optional() {
   value=$(awk -F= -v key="$key" '$1 == key { print substr($0, index($0, "=") + 1); exit }' "$manifest")
   if [[ -n "$value" ]]; then printf '%s' "$value"; else printf '%s' "$fallback"; fi
 }
-expected_commit=$(manifest_value CATBIRD_MLS_COMMIT)
-expected_repository=$(manifest_value CATBIRD_MLS_REPOSITORY)
 expected_features=$(manifest_value CATBIRD_MLS_FEATURES_JSON)
 expected_lock=$(manifest_value BIR_DAEMON_LOCK_SHA256)
 expected_toolchain=$(manifest_value RUST_TOOLCHAIN)
-[[ "$expected_commit" =~ ^[0-9a-f]{40}$ ]] || { printf 'invalid immutable commit\n' >&2; exit 1; }
+# cargo may be selected by rustup while PATH selects an unrelated rustc shim.
+export RUSTC RUSTDOC
+RUSTC=$(rustup which --toolchain "$expected_toolchain" rustc)
+RUSTDOC=$(rustup which --toolchain "$expected_toolchain" rustdoc)
+compiler_version=$("$RUSTC" --version | awk '{print $2}')
+[[ "$compiler_version" == "$expected_toolchain" ]] || { echo "Unexpected rustc $compiler_version" >&2; exit 1; }
 actual_lock=$(shasum -a 256 "$repo_root/Cargo.lock" | awk '{print $1}')
 if [[ "$actual_lock" != "$expected_lock" ]]; then
   printf 'Cargo.lock provenance mismatch: expected %s, got %s\n' "$expected_lock" "$actual_lock" >&2
@@ -61,64 +64,61 @@ jq -e --argjson expected_features "$expected_features" '
   end
 ' "$metadata" >/dev/null
 
-package_source=$(jq -r '[.packages[] | select(.name == "catbird_mls")][0].source // "path"' "$metadata")
-if [[ "$package_source" == "path" ]]; then
-  expected_child=$(manifest_value CATBIRD_MLS_CHILD)
-  expected_tree=$(manifest_value CATBIRD_MLS_TREE)
-  sibling_rel=$(manifest_value_optional CATBIRD_MLS_SIBLING_DIR "../catbird-mls")
-  sibling_root="$repo_root/$sibling_rel"
-  [[ -d "$sibling_root" ]] || { printf 'catbird-mls sibling not found: %s\n' "$sibling_root" >&2; exit 1; }
-
-  resolved_mls_manifest=$(jq -er '[.packages[] | select(.name == "catbird_mls") | .manifest_path] | if length == 1 then .[0] else error("expected one catbird_mls package") end' "$metadata")
-  expected_mls_manifest=$(cd "$sibling_root" && pwd)/Cargo.toml
-  if [[ "$resolved_mls_manifest" != "$expected_mls_manifest" ]]; then
-    printf 'Cargo resolved catbird_mls outside checked sibling\nexpected: %s\nactual:   %s\n' \
-      "$expected_mls_manifest" "$resolved_mls_manifest" >&2
-    exit 1
-  fi
-
-  if [[ -d "$sibling_root/.jj" ]] && command -v jj >/dev/null 2>&1; then
-    status_output=$(cd "$sibling_root" && jj --ignore-working-copy st)
-    if ! grep -Fq 'The working copy has no changes.' <<<"$status_output"; then
-      printf 'catbird-mls sibling is dirty or conflicted: %s\n%s\n' "$sibling_root" "$status_output" >&2
-      exit 1
-    fi
-
-    actual_child=$(cd "$sibling_root" && jj --ignore-working-copy log -r '@' --no-graph -T 'commit_id')
-    actual_parent=$(cd "$sibling_root" && jj --ignore-working-copy log -r '@-' --no-graph -T 'commit_id')
-    actual_tree=$(cd "$sibling_root" && jj --ignore-working-copy debug object commit "$actual_child" | awk '/TreeId\(/ { getline; gsub(/[",[:space:]]/, ""); print; exit }')
-
-    if [[ "$actual_child" != "$expected_child" || "$actual_parent" != "$expected_commit" || "$actual_tree" != "$expected_tree" ]]; then
-      printf 'catbird-mls provenance mismatch\nexpected child: %s\nactual child:   %s\nexpected parent: %s\nactual parent:   %s\nexpected tree:   %s\nactual tree:     %s\n' \
-        "$expected_child" "$actual_child" "$expected_commit" "$actual_parent" "$expected_tree" "$actual_tree" >&2
-      exit 1
-    fi
+# Check the packages Cargo actually selected, including subcrates with a
+# separate manifest under the same pinned sibling repository.
+verify_package() {
+  local name=$1 prefix=$2 sibling_dir=$3 manifest_path=$4
+  local commit repository root source resolved_manifest actual tree expected_tree edits ancestor gitdir
+  commit=$(manifest_value "${prefix}_COMMIT")
+  repository=$(manifest_value "${prefix}_REPOSITORY")
+  [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || { echo "Invalid immutable revision for $name" >&2; return 1; }
+  resolved_manifest=$(jq -er --arg name "$name" '
+    [.packages[] | select(.name == $name)] |
+    if length == 1 then .[0].manifest_path else error("ambiguous or missing " + $name) end
+  ' "$metadata")
+  source=$(jq -er --arg name "$name" '.packages[] | select(.name == $name) | .source // "path"' "$metadata")
+  if [[ "$source" != "path" ]]; then
+    [[ "$source" == "git+$repository?rev=$commit#$commit" ]] || {
+      echo "Unexpected locked source for $name: $source" >&2
+      return 1
+    }
   else
-    status_output=$(git -C "$sibling_root" status --porcelain --untracked-files=all)
-    if [[ -n "$status_output" ]]; then
-      printf 'catbird-mls sibling is dirty or conflicted: %s\n%s\n' "$sibling_root" "$status_output" >&2
-      exit 1
+    root=$(cd "$repo_root/$sibling_dir" && pwd -P)
+    [[ "$resolved_manifest" == "$root/$manifest_path" ]] || {
+      echo "Unexpected resolved manifest for $name: $resolved_manifest" >&2
+      return 1
+    }
+    if [[ -d "$root/.jj" ]]; then
+      # Snapshot before inspecting a jj working copy. Empty working commits are
+      # workspace-specific. Verify the sealed ancestor and the current tree.
+      gitdir=$(cd "$root" && jj git root)
+      actual=$(cd "$root" && jj log --no-graph -r '@' -T commit_id)
+      ancestor=$(cd "$root" && jj log --no-graph -r "$commit & ::@" -T commit_id)
+      [[ "$ancestor" == "$commit" ]] || { echo "Missing sealed revision for $name" >&2; return 1; }
+      edits=$(cd "$root" && jj diff --summary -r '@')
+      if [[ -n "$edits" ]]; then
+        echo "Modified sources for $name at $root" >&2
+        return 1
+      fi
+    else
+      gitdir=$(git -C "$root" rev-parse --absolute-git-dir)
+      actual=$(git -C "$root" rev-parse HEAD)
+      [[ "$actual" == "$commit" ]] || { echo "$name resolved $actual, expected $commit" >&2; return 1; }
+      edits=$(git -C "$root" status --porcelain --untracked-files=all)
+      if [[ -n "$edits" ]]; then
+        echo "Modified sources for $name at $root" >&2
+        return 1
+      fi
     fi
-
-    actual_parent=$(git -C "$sibling_root" rev-parse HEAD)
-    actual_tree=$(git -C "$sibling_root" rev-parse 'HEAD^{tree}')
-    actual_child="git-head:$actual_parent"
-
-    if [[ "$actual_parent" != "$expected_commit" || "$actual_tree" != "$expected_tree" ]]; then
-      printf 'catbird-mls provenance mismatch\nexpected commit: %s\nactual commit:   %s\nexpected tree:   %s\nactual tree:     %s\n' \
-        "$expected_commit" "$actual_parent" "$expected_tree" "$actual_tree" >&2
-      exit 1
-    fi
+    tree=$(git --git-dir="$gitdir" rev-parse "$actual^{tree}")
+    expected_tree=$(manifest_value "${prefix}_TREE")
+    [[ "$tree" == "$expected_tree" ]] || { echo "Unexpected source tree for $name at $actual" >&2; return 1; }
   fi
-
-  printf 'exact Cargo-resolved catbird-mls and lock provenance verified: manifest=%s commit=%s child=%s tree=%s features=%s lock=%s toolchain=%s\n' \
-    "$resolved_mls_manifest" "$actual_parent" "$actual_child" "$actual_tree" "$expected_features" "$actual_lock" "$expected_toolchain"
-else
-  expected_source="git+$expected_repository?rev=$expected_commit#$expected_commit"
-  if [[ "$package_source" != "$expected_source" ]]; then
-    printf 'catbird_mls source mismatch: expected %s, got %s\n' "$expected_source" "$package_source" >&2
-    exit 1
-  fi
-  printf 'immutable Cargo-resolved core verified: source=%s features=%s lock=%s toolchain=%s\n' \
-    "$expected_source" "$expected_features" "$actual_lock" "$expected_toolchain"
-fi
+  printf 'Verified %s %s (%s)\n' "$name" "$commit" "$resolved_manifest"
+}
+verify_package catbird_mls CATBIRD_MLS "$(manifest_value_optional CATBIRD_MLS_SIBLING_DIR ../catbird-mls)" Cargo.toml
+verify_package catbird-atproto CATBIRD_ATPROTO ../catbird-atproto Cargo.toml
+verify_package atproto-spaces CATBIRD_ATPROTO ../catbird-atproto atproto-spaces/Cargo.toml
+verify_package labyrinth LABYRINTH ../labyrinth Cargo.toml
+verify_package labyrinth-protocol LABYRINTH ../labyrinth labyrinth-protocol/Cargo.toml
+printf 'Verified lock %s, features %s and toolchain %s\n' "$actual_lock" "$expected_features" "$expected_toolchain"
