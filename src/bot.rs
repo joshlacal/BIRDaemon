@@ -643,6 +643,7 @@ pub struct BirdPlatformTransport {
     pds_base: url::Url,
     home_ds_base: Option<url::Url>,
     bot_did: Option<String>,
+    home_ds_did: Option<String>,
     home_ds_audience: Option<String>,
     allow_test_loopback: bool,
 }
@@ -655,6 +656,7 @@ impl BirdPlatformTransport {
             home_ds_base: None,
             bot_did: None,
             home_ds_audience: None,
+            home_ds_did: None,
             allow_test_loopback: test_loopback_allowed(allow_test_loopback),
         })
     }
@@ -674,6 +676,7 @@ impl BirdPlatformTransport {
             allow_test_loopback,
         )?);
         transport.bot_did = Some(bot_did);
+        transport.home_ds_did = Some(home_ds_did.split('#').next().unwrap_or(&home_ds_did).into());
         transport.home_ds_audience = Some(service_audience(&home_ds_did)?);
         Ok(transport)
     }
@@ -731,6 +734,46 @@ impl PlatformTransport for BirdPlatformTransport {
             let suffix = self.pds_base.path().trim_end_matches('/');
             let mut rewritten = self.pds_base.clone();
             rewritten.set_path(&format!("{suffix}/plc.directory{}", target.path()));
+            rewritten.set_query(target.query());
+            target = rewritten;
+        } else if self.allow_test_loopback
+            && target.scheme() == "https"
+            && target.path().ends_with("/.well-known/did.json")
+            && self
+                .home_ds_did
+                .as_deref()
+                .and_then(|did| did.strip_prefix("did:web:"))
+                .and_then(|identifier| identifier.split(':').next())
+                .is_some_and(|host| {
+                    target
+                        .host_str()
+                        .is_some_and(|target_host| target_host.eq_ignore_ascii_case(host))
+                })
+        {
+            // Strict DID resolution goes to the did:web authority itself, never the PDS. Route
+            // that independent logical origin to the fixture listener only in loopback tests.
+            let mut rewritten = self
+                .home_ds_base
+                .clone()
+                .expect("identity transport has a home DS endpoint");
+            rewritten.set_path(target.path());
+            rewritten.set_query(target.query());
+            target = rewritten;
+        } else if self.allow_test_loopback
+            && self.pds_base.scheme() == "http"
+            && target.scheme() == "https"
+            && target.host_str() == self.pds_base.host_str()
+            && target.port() == self.pds_base.port()
+            && target
+                .host_str()
+                .and_then(|host| host.parse::<IpAddr>().ok())
+                .is_some_and(|address| address.is_loopback())
+        {
+            // The strict repository verifier requires the independently resolved DID document to
+            // advertise an HTTPS PDS. Local fixtures expose that logical origin over their
+            // configured loopback HTTP listener; production never enters this branch.
+            let mut rewritten = self.pds_base.clone();
+            rewritten.set_path(target.path());
             rewritten.set_query(target.query());
             target = rewritten;
         }

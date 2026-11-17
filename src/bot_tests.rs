@@ -243,6 +243,7 @@ fn did_doc_with_atproto_key(did: &str, base_url: &str) -> Value {
         .strip_prefix("did:key:")
         .expect("did:key prefix")
         .to_string();
+    let pds_endpoint = base_url.replacen("http://", "https://", 1);
     json!({
         "id": did,
         "verificationMethod": [{
@@ -254,7 +255,7 @@ fn did_doc_with_atproto_key(did: &str, base_url: &str) -> Value {
         "service": [{
             "id": format!("{did}#atproto_pds"),
             "type": "AtprotoPersonalDataServer",
-            "serviceEndpoint": base_url,
+            "serviceEndpoint": pds_endpoint,
         }],
     })
 }
