@@ -26,9 +26,7 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 const SERVICE_AUTH_MAX_LIFETIME_SECONDS: i64 = 60;
 const CONVERSATION_PAGE_SIZE: u32 = 500;
 
-fn list_all_conversations(
-    client: &CatbirdMlsClient,
-) -> Result<Vec<ConversationRow>, MLSError> {
+fn list_all_conversations(client: &CatbirdMlsClient) -> Result<Vec<ConversationRow>, MLSError> {
     let mut conversations = Vec::new();
     let mut before_updated_ms = None;
     loop {
