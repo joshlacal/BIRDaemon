@@ -24,7 +24,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Checkout pinned catbird-mls, catbird-atproto and labyrinth siblings
+      - name: Checkout pinned MLS, Petrel and Labyrinth siblings
         run: |
           source scripts/canonical-sibling-provenance.env
           checkout() {
@@ -36,6 +36,8 @@ jobs:
             test "$(git -C "../$1" rev-parse HEAD)" = "$3"
           }
           checkout catbird-mls "$CATBIRD_MLS_REPOSITORY" "$CATBIRD_MLS_COMMIT"
+          checkout Petrel "$PETREL_REPOSITORY" "$PETREL_COMMIT"
+          checkout PetrelCatbird "$PETREL_CATBIRD_REPOSITORY" "$PETREL_CATBIRD_COMMIT"
           checkout catbird-atproto "$CATBIRD_ATPROTO_REPOSITORY" "$CATBIRD_ATPROTO_COMMIT"
           checkout labyrinth "$LABYRINTH_REPOSITORY" "$LABYRINTH_COMMIT"
       - name: Record native Linux runner and install build prerequisites

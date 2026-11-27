@@ -27,41 +27,27 @@ async fn authenticate_with_pds(
             "PDS endpoint must be an HTTPS base URL without credentials, query, or fragment"
         );
     }
-    let http = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
-        .build()?;
-    let endpoint = format!(
-        "{}/xrpc/com.atproto.server.createSession",
-        pds_endpoint.trim_end_matches('/')
+    let client =
+        petrel::xrpc::XrpcClient::new(pds_base, Arc::new(petrel::net::ReqwestTransport::new()?))?;
+    let input = petrel_api::generated::com::atproto::server::create_session::Input::new(
+        identifier.to_owned(),
+        app_password.to_owned(),
     );
-
-    let response = http
-        .post(endpoint)
-        .json(&serde_json::json!({
-            "identifier": identifier,
-            "password": app_password,
-        }))
-        .send()
+    let mut transport = petrel::net::SendOptions::new();
+    transport.timeout = Some(std::time::Duration::from_secs(15));
+    let options = petrel::xrpc::CallOptions {
+        redirects: petrel::net::RedirectPolicy::Never,
+        transport,
+        ..Default::default()
+    };
+    let output = client
+        .send::<petrel_api::generated::com::atproto::server::create_session::CreateSession>(
+            (),
+            input,
+            &options,
+        )
         .await?;
-    let status = response.status();
-    let body = response.bytes().await?;
-    let value: serde_json::Value = serde_json::from_slice(&body)?;
-    if !status.is_success() {
-        anyhow::bail!("PDS createSession failed ({status}): {value}");
-    }
-    let did = value
-        .get("did")
-        .and_then(|value| value.as_str())
-        .ok_or_else(|| anyhow::anyhow!("missing did in createSession response"))?
-        .to_string();
-    let access_jwt = value
-        .get("accessJwt")
-        .and_then(|value| value.as_str())
-        .ok_or_else(|| anyhow::anyhow!("missing accessJwt in createSession response"))?
-        .to_string();
-    Ok((did, access_jwt))
+    Ok((output.did.to_string(), output.access_jwt))
 }
 
 #[tokio::main]

@@ -14,7 +14,8 @@ test-support = []
 [dependencies]
 # Unified clean-slate MLS + Labyrinth SDK (`G2`, `G3`, `I15`, `I16`)
 catbird_mls = { path = "../catbird-mls" }
-catbird-atproto = { path = "../catbird-atproto" }
+petrel = { path = "../Petrel/rust/petrel" }
+petrel-api = { path = "../Petrel/rust/petrel-api", features = ["com_atproto"] }
 
 # Async runtime & HTTP client (LLM + direct federated mls-ds / PDS XRPC calls; zero Nest per G3)
 tokio = { version = "1", features = ["full"] }
@@ -54,4 +55,5 @@ rusqlite = { version = "=0.37.0", default-features = false, features = ["bundled
 tempfile = "3"
 p256 = { version = "0.13", features = ["ecdsa"] }
 labyrinth-protocol = { path = "../labyrinth/labyrinth-protocol" }
+# The shared MLS repository-proof fixture accepts this sibling’s signing-key type.
 atproto-spaces = { path = "../catbird-atproto/atproto-spaces", default-features = false }

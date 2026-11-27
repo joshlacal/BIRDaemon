@@ -84,7 +84,7 @@ verify_package() {
     }
   else
     root=$(cd "$repo_root/$sibling_dir" && pwd -P)
-    [[ "$resolved_manifest" == "$root/$manifest_path" ]] || {
+    [[ "$(cd "$(dirname "$resolved_manifest")" && pwd -P)/$(basename "$resolved_manifest")" == "$root/$manifest_path" ]] || {
       echo "Unexpected resolved manifest for $name: $resolved_manifest" >&2
       return 1
     }
@@ -117,7 +117,11 @@ verify_package() {
   printf 'Verified %s %s (%s)\n' "$name" "$commit" "$resolved_manifest"
 }
 verify_package catbird_mls CATBIRD_MLS "$(manifest_value_optional CATBIRD_MLS_SIBLING_DIR ../catbird-mls)" Cargo.toml
-verify_package catbird-atproto CATBIRD_ATPROTO ../catbird-atproto Cargo.toml
+verify_package petrel PETREL ../Petrel rust/petrel/Cargo.toml
+verify_package petrel-core PETREL ../Petrel rust/petrel-core/Cargo.toml
+verify_package petrel-api PETREL ../Petrel rust/petrel-api/Cargo.toml
+verify_package petrel-spaces PETREL ../Petrel rust/petrel-spaces/Cargo.toml
+verify_package petrel-catbird PETREL_CATBIRD ../PetrelCatbird rust/petrel-catbird/Cargo.toml
 verify_package atproto-spaces CATBIRD_ATPROTO ../catbird-atproto atproto-spaces/Cargo.toml
 verify_package labyrinth LABYRINTH ../labyrinth Cargo.toml
 verify_package labyrinth-protocol LABYRINTH ../labyrinth labyrinth-protocol/Cargo.toml
