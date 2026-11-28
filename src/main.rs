@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 mod bot;
 mod bridge_client;
 mod chat_authority;
