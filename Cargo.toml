@@ -22,7 +22,7 @@ tokio = { version = "1", features = ["full"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
 
 # Storage
-rusqlite = { version = "=0.37.0", features = ["bundled-sqlcipher"] }
+rusqlite = { version = "0.41", default-features = false, features = ["bundled-sqlcipher", "cache", "fallible_uint"] }
 
 # Serialization
 serde = { version = "1.0", features = ["derive"] }
@@ -44,8 +44,8 @@ ciborium = "0.2"
 # Crypto / encoding
 base64 = "0.22"
 ed25519-dalek = "2.2"
-openmls_basic_credential = { version = "=0.6.0-rc.3", git = "https://github.com/joshlacal/openmls", rev = "679bdc31ef44dc919f28aee9ce442ec8eb0682c0", features = ["draft-ietf-mls-pq-ciphersuites"] }
-openmls_traits = { version = "=0.6.0-rc.3", git = "https://github.com/joshlacal/openmls", rev = "679bdc31ef44dc919f28aee9ce442ec8eb0682c0", features = ["extensions-draft", "draft-ietf-mls-pq-ciphersuites"] }
+openmls_basic_credential = { version = "=0.7.0-rc.1", git = "https://github.com/joshlacal/openmls", rev = "8724162888dc9d9d71d84e997286cadfb1084d83", features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls_traits = { version = "=0.7.0-rc.1", git = "https://github.com/joshlacal/openmls", rev = "8724162888dc9d9d71d84e997286cadfb1084d83", features = ["extensions-draft", "draft-ietf-mls-pq-ciphersuites"] }
 sha2 = "0.10"
 hex = "0.4"
 

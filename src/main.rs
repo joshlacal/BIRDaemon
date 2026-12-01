@@ -539,7 +539,7 @@ fn enrollment_body(
             add_by_value: "supported".into(),
             application_frame_profile: "dagCborApplication1".into(),
             attachment_profile: "aes256GcmBlob1".into(),
-            cipher_suite: CipherSuite::MLS256XWINGCHACHA20POLY1305SHA256Ed25519,
+            cipher_suite: CipherSuite::MLS128MLKEM768X25519AES128GCMSHA256Ed25519,
             control_profile: "publicGroup1".into(),
             credential_type: "basic".into(),
             external_pub_group_info: "presentButExternalCommitsForbidden".into(),
