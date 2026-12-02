@@ -872,7 +872,7 @@ impl NestClient {
             }
             snapshot_expires_at.get_or_insert(expiry);
             for item in output.items {
-                let device = parse_device_view(item.device)?;
+                let device = parse_device_view(*item.device)?;
                 if !seen_device_ids.insert(device.device_id.clone()) {
                     return Err(AuthorityError::InvalidDeviceResponse);
                 }
