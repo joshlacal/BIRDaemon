@@ -538,7 +538,7 @@ fn enrollment_body(
     let body = DeviceEnrollmentBody {
         actor_did: petrel_core::Did::parse(did)
             .map_err(|error| anyhow::anyhow!("invalid enrollment actor DID: {error}"))?,
-        capability: DeviceCapability {
+        capability: Box::new(DeviceCapability {
             add_by_value: "supported".into(),
             application_frame_profile: "dagCborApplication1".into(),
             attachment_profile: "aes256GcmBlob1".into(),
@@ -555,7 +555,7 @@ fn enrollment_body(
             typing_profile: "signedClearEphemeral1".into(),
             update_path: "supported".into(),
             extra_data: None,
-        },
+        }),
         device_id: device_id.to_owned(),
         device_name: "BIRDaemon".into(),
         expected_auth_generation: 0,
