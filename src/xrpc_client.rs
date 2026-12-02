@@ -368,7 +368,7 @@ impl BirdApiClient {
                         "authoritative device inventory contains duplicate device IDs".into(),
                     ));
                 }
-                devices.push(item.device);
+                devices.push(*item.device);
             }
             if !output.has_more {
                 if output.next_page_cursor.is_some() {
@@ -792,9 +792,13 @@ fn validate_prepared_request_scope(
         | CanonicalOperation::GetConversationState
         | CanonicalOperation::GetDevices
         | CanonicalOperation::GetEntries
+        | CanonicalOperation::GetInviteLinkPreview
         | CanonicalOperation::GetLeafRecoveryInbox
         | CanonicalOperation::GetOwnDevices
-        | CanonicalOperation::GetPendingWelcomes => "GET",
+        | CanonicalOperation::GetPendingWelcomes
+        | CanonicalOperation::ListInviteLinks
+        | CanonicalOperation::ListJoinRequests
+        | CanonicalOperation::ListOwnJoinRequests => "GET",
         CanonicalOperation::SubscribeEvents => {
             return Err(OrchestratorError::InvalidInput(
                 "streaming and octet-stream operations cannot use the prepared JSON gateway".into(),
@@ -851,7 +855,10 @@ fn validate_prepared_request_scope(
             "prepared request caller scope does not match admitted device".into(),
         ));
     }
-    if expected_method == "GET" && query_device_id.as_deref() != Some(snapshot.device_id()) {
+    if expected_method == "GET"
+        && request.operation != CanonicalOperation::GetInviteLinkPreview
+        && query_device_id.as_deref() != Some(snapshot.device_id())
+    {
         return Err(OrchestratorError::Credential(
             "prepared GET request omitted the admitted caller device scope".into(),
         ));
@@ -1065,6 +1072,10 @@ fn canonical_entry_sequence(entry: &crate::chat::defs::ConversationEntry) -> i64
         ConversationEntry::DirectRequestEntry(entry) => entry.seq,
         ConversationEntry::DirectRequestAcceptanceEntry(entry) => entry.seq,
         ConversationEntry::AccountDeletedEntry(entry) => entry.seq,
+        ConversationEntry::InviteLinkCreatedEntry(entry) => entry.seq,
+        ConversationEntry::InviteLinkRevokedEntry(entry) => entry.seq,
+        ConversationEntry::InviteLinkRedemptionEntry(entry) => entry.seq,
+        ConversationEntry::JoinRequestApprovedEntry(entry) => entry.seq,
     }
 }
 
@@ -2106,7 +2117,7 @@ mod canonical_admission_projection_tests {
             else {
                 panic!("missing canonical state")
             };
-            let state = item.state;
+            let state = *item.state;
             assert_eq!(state, expected);
             let view = canonical_conversation_view(&state).unwrap();
             assert_eq!(view.canonical_state.as_ref(), Some(&state));
@@ -2151,5 +2162,65 @@ mod canonical_admission_projection_tests {
         assert!(legacy.canonical_state.is_none());
         wire["participants"][1]["status"] = serde_json::json!("unknown");
         assert!(decode_conversations_inventory(&inventory(wire)).is_err());
+    }
+
+    #[test]
+    fn invite_link_get_operations_and_join_request_event_decode_cleanly() {
+        let public_key = vec![7_u8; 32];
+        let snapshot = AuthoritySnapshot::new(
+            "opaque-session".into(),
+            "did:plc:alicefixtureaaaaaaaaaaaa".into(),
+            "70707070-7070-4070-b070-707070707070".into(),
+            7,
+            derive_key_id(&public_key),
+            public_key,
+            1,
+        )
+        .unwrap();
+        let device = snapshot.device_id();
+        for (operation, path) in [
+            (
+                CanonicalOperation::GetInviteLinkPreview,
+                "/xrpc/blue.catbird.chat.getInviteLinkPreview?inviteLinkId=22222222-2222-4222-8222-222222222222".to_string(),
+            ),
+            (
+                CanonicalOperation::ListInviteLinks,
+                format!("/xrpc/blue.catbird.chat.listInviteLinks?actorDeviceId={device}&conversationId=11111111-1111-4111-8111-111111111111"),
+            ),
+            (
+                CanonicalOperation::ListJoinRequests,
+                format!("/xrpc/blue.catbird.chat.listJoinRequests?actorDeviceId={device}&conversationId=11111111-1111-4111-8111-111111111111"),
+            ),
+            (
+                CanonicalOperation::ListOwnJoinRequests,
+                format!("/xrpc/blue.catbird.chat.listOwnJoinRequests?actorDeviceId={device}"),
+            ),
+        ] {
+            let req = PreparedRequest {
+                operation,
+                method: "GET".into(),
+                path,
+                body: None,
+            };
+            assert!(
+                validate_prepared_request_scope(&req, &snapshot).is_ok(),
+                "GET invite-link operation {operation:?} should validate"
+            );
+        }
+
+        let payload: crate::chat::defs::ProtocolEventPayload = serde_json::from_value(json!({
+            "$type": "blue.catbird.chat.defs#joinRequestEvent",
+            "kind": "requested",
+            "conversationId": "11111111-1111-4111-8111-111111111111",
+            "sequencerDid": "did:web:chat.catbird.blue",
+            "inviteLinkId": "22222222-2222-4222-8222-222222222222",
+            "joinRequestId": "33333333-3333-4333-8333-333333333333",
+            "requesterDid": "did:plc:z72i7hdynmk6r22z27h6tvur"
+        }))
+        .unwrap();
+        assert!(matches!(
+            payload,
+            crate::chat::defs::ProtocolEventPayload::JoinRequestEvent(_)
+        ));
     }
 }

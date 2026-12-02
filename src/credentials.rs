@@ -627,9 +627,14 @@ fn prepared_enrollment_binding(
     if let Value::Object(root) = &mut value {
         if let Some(Value::Object(request)) = root.get_mut("signedRequest") {
             if let Some(Value::Object(body)) = request.get_mut("body") {
-                body.entry("$type".to_owned()).or_insert_with(|| {
-                    Value::String(crate::chat::defs::DeviceEnrollmentBody::TYPE_IDENTIFIER.into())
-                });
+                if !body.contains_key("$type") {
+                    body.insert(
+                        "$type".to_owned(),
+                        Value::String(
+                            crate::chat::defs::DeviceEnrollmentBody::TYPE_IDENTIFIER.into(),
+                        ),
+                    );
+                }
             }
         }
     }
