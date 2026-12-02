@@ -6,6 +6,7 @@ mod credentials;
 mod keychain;
 
 mod storage;
+mod tls;
 mod websocket;
 mod xrpc_client;
 
@@ -41,6 +42,8 @@ mod pds_session;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    tls::install_crypto_provider();
+
     // Init tracing
     tracing_subscriber::fmt()
         .with_env_filter(

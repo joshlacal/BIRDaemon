@@ -38,6 +38,10 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # WebSocket (for MLS event subscription)
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-native-roots"] }
 
+# Process-level rustls crypto provider (src/tls.rs); both features are already
+# enabled by transitive dependencies, so this adds no new crates.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+
 # DAG-CBOR (for WebSocket frame parsing)
 ciborium = "0.2"
 
