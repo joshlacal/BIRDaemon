@@ -1,6 +1,6 @@
 # BIRDaemon
 
-Headless Rust MLS chatbot daemon (`bird-daemon`) for the AT Protocol. `BIRDaemon` signs in directly to an AT Protocol PDS (without `nest`), enrolls as an MLS `0x0010` device via `catbird-mls`, syncs encrypted conversations and group invite-link/join-request events, dispatches incoming messages to a configured LLM/agent backend, and posts end-to-end encrypted replies.
+Headless Rust MLS chatbot daemon (`bird-daemon`) for the AT Protocol. `BIRDaemon` signs in to its AT Protocol PDS directly with an app password, enrolls through a `nest` gateway for encrypted-chat authority, registers as an MLS `0x0010` device via `catbird-mls`, syncs encrypted conversations and group invite-link/join-request events, dispatches incoming messages to a configured LLM/agent backend, and posts end-to-end encrypted replies.
 
 ## Capabilities
 
@@ -10,10 +10,12 @@ Headless Rust MLS chatbot daemon (`bird-daemon`) for the AT Protocol. `BIRDaemon
 
 ## Build & Run
 
+`BIRDaemon` needs a `nest` deployment for encrypted chat. Set `BIRD_NEST_BASE_URL` to the gateway's base URL (for example `https://api.catbird.blue`). On first start the daemon opens a browser for a one-time loopback enrollment with that gateway (`src/chat_authority.rs`); later starts restore it. Without `BIRD_NEST_BASE_URL`, the daemon initializes its MLS store and then exits before starting the chat loop.
+
 ```bash
 scripts/check-canonical-sibling-provenance.sh
 cargo build --release
-RUST_LOG=info cargo run
+BIRD_NEST_BASE_URL=https://api.catbird.blue RUST_LOG=info cargo run
 ```
 
 Runtime data paths, environment variables, and `config.json` fields are detailed in [AGENTS.md](AGENTS.md). See [SECURITY.md](SECURITY.md) for vulnerability reporting.

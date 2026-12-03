@@ -27,11 +27,12 @@ See [README.md](README.md) for a top-level overview; there is no deploy script o
 
 ## Environment Variables
 
-Only two true env vars; everything else is in `config.json` (see below).
+Three true env vars; everything else is in `config.json` (see below).
 
 | Var | Where | Purpose |
 |-----|-------|---------|
 | `BIRD_APP_PASSWORD` | `~/Library/Application Support/BirdDaemon/.env` (loaded via `dotenvy`) | Bluesky **app password**. Required. Also used as the SQLCipher encryption key for the MLS DB. |
+| `BIRD_NEST_BASE_URL` | process env | Base URL of the `nest` gateway used for clean-chat authority enrollment and Nest-proxied chat requests. Required for the chat loop: when unset the daemon logs `Clean-chat authority disabled` and exits after MLS init. |
 | `RUST_LOG` | process env | `tracing` `EnvFilter`; defaults to `info` if unset. |
 
 There is no `.env.example`. The `.env` file must contain `BIRD_APP_PASSWORD=...`.
