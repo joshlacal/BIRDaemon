@@ -77,6 +77,7 @@ pub struct BirdApiClient {
     nest: Option<Arc<NestClient>>,
     authority: Option<Arc<AuthorityState>>,
     signer: Arc<Mutex<Option<Arc<dyn CleanChatRequestSigner>>>>,
+    credentials: Option<Arc<FileCredentialStore>>,
     inventory: Arc<Mutex<Option<InventoryFence>>>,
     pending_welcomes: Arc<Mutex<HashMap<String, CachedPendingWelcome>>>,
     cached_coordinates: Arc<Mutex<HashMap<String, crate::chat::defs::ConversationCoordinates>>>,
@@ -120,6 +121,7 @@ impl BirdApiClient {
             session,
             did,
             nest: None,
+            credentials: None,
             authority: None,
             signer: Arc::new(Mutex::new(None)),
             inventory: Arc::new(Mutex::new(None)),
@@ -133,8 +135,9 @@ impl BirdApiClient {
         mut self,
         nest: Arc<NestClient>,
         authority: Arc<AuthorityState>,
-        _credentials: Arc<FileCredentialStore>,
+        credentials: Arc<FileCredentialStore>,
     ) -> Self {
+        self.credentials = Some(credentials);
         self.nest = Some(nest);
         self.authority = Some(authority);
         self
@@ -291,9 +294,18 @@ impl BirdApiClient {
         call: &CallAuthority,
         path: &str,
     ) -> Result<GatewayResponse> {
+        use catbird_mls::orchestrator::credentials::CredentialStore;
+        let signer = self
+            .credentials
+            .as_ref()
+            .ok_or_else(|| OrchestratorError::Credential("missing credential store".into()))?
+            .get_signing_key(call.snapshot.actor_did())
+            .await?
+            .and_then(|key| serde_json::from_slice(&key).ok())
+            .ok_or_else(|| OrchestratorError::Credential("missing device signing key".into()))?;
         let response = call
             .nest
-            .get_clean_chat_response(&call.snapshot, path)
+            .get_clean_chat_response(&call.snapshot, path, &signer)
             .await
             .map_err(|error| self.map_authority_error(call, error))?;
         self.observe_remote_binding_failure(call, &response);
@@ -1133,10 +1145,7 @@ impl MLSAPIClient for BirdApiClient {
                         "prepared GET request unexpectedly contained a body".into(),
                     ));
                 }
-                call.nest
-                    .get_clean_chat_response(&call.snapshot, &path)
-                    .await
-                    .map_err(|error| self.map_authority_error(&call, error))?
+                return self.canonical_get_response(&call, &path).await;
             }
             "POST" => call
                 .nest
@@ -1547,12 +1556,12 @@ impl BirdApiClient {
     /// Download an encrypted blob by ID from the canonical Nest proxy.
     pub async fn get_blob(&self, blob_id: &str) -> Result<Vec<u8>> {
         let call = self.authority_for_call()?;
-        let response = call
-            .nest
-            .get_blob(&call.snapshot, blob_id)
-            .await
-            .map_err(|error| self.map_authority_error(&call, error))?;
-        self.observe_remote_binding_failure(&call, &response);
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("blobId", blob_id)
+            .finish();
+        let response = self
+            .canonical_get_response(&call, &format!("/xrpc/blue.catbird.chat.getBlob?{query}"))
+            .await?;
         if !(200..300).contains(&response.status) {
             return Err(OrchestratorError::ServerError {
                 status: response.status,
