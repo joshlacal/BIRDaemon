@@ -148,44 +148,6 @@ impl BirdApiClient {
         *s = Some(signer);
     }
 
-    /// Get a v2 subscription ticket through Nest. The returned endpoint is
-    /// opened directly by the WebSocket client; Nest explicitly refuses to
-    /// proxy `subscribeEvents` upgrades.
-    pub async fn get_subscription_ticket(&self) -> Result<(String, String)> {
-        let call = self.authority_for_call()?;
-        let (inventory_session_id, event_cursor) = self.inventory_for_call(&call)?;
-        let response = call
-            .nest
-            .get_subscription_ticket_response(&call.snapshot, &inventory_session_id, &event_cursor)
-            .await
-            .map_err(|error| self.map_authority_error(&call, error))?;
-        self.observe_remote_binding_failure(&call, &response);
-        let body = Self::require_successful_response(
-            "getSubscriptionTicket",
-            GatewayResponse {
-                status: response.status,
-                content_type: response.content_type,
-                body: response.body,
-            },
-        )?;
-        let value: serde_json::Value = serde_json::from_slice(&body).map_err(|_| {
-            OrchestratorError::Serialization("invalid getSubscriptionTicket response".into())
-        })?;
-        let ticket = value
-            .get("ticket")
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| OrchestratorError::Serialization("missing subscription ticket".into()))?
-            .to_owned();
-        let endpoint = value
-            .get("endpoint")
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| {
-                OrchestratorError::Serialization("missing subscription endpoint".into())
-            })?
-            .to_owned();
-        Ok((ticket, endpoint))
-    }
-
     fn authority_for_call(&self) -> Result<CallAuthority> {
         let nest = self.nest.clone().ok_or_else(|| {
             OrchestratorError::Api("clean-chat Nest transport is not configured".into())
@@ -309,10 +271,16 @@ impl BirdApiClient {
             .await
             .map_err(|error| self.map_authority_error(call, error))?;
         self.observe_remote_binding_failure(call, &response);
+        let mut body = response.body;
+        if response.status == 200
+            && path.split('?').next() == Some("/xrpc/blue.catbird.chat.getPendingWelcomes")
+        {
+            tag_legacy_welcome_items(&mut body)?;
+        }
         Ok(GatewayResponse {
             status: response.status,
             content_type: response.content_type,
-            body: response.body,
+            body,
         })
     }
 
@@ -408,6 +376,37 @@ impl BirdApiClient {
         Err(OrchestratorError::Api(format!(
             "getOwnDevices exceeded the {MAX_DEVICE_PAGES}-page safety bound"
         )))
+    }
+
+    pub(crate) async fn current_conversation_state(
+        &self,
+        id: &str,
+    ) -> Result<crate::chat::defs::ConversationState> {
+        validate_stable_conversation_id(id)?;
+        let call = self.authority_for_call()?;
+        let path = format!(
+            "/xrpc/blue.catbird.chat.getConversationState?actorDeviceId={}&conversationId={id}",
+            call.snapshot.device_id()
+        );
+        let response = self.canonical_get_response(&call, &path).await?;
+        let body = Self::require_successful_response("getConversationState", response)?;
+        let decoded =
+            decode_clean_chat_response(CanonicalOperation::GetConversationState.into(), body)
+                .map_err(|error| {
+                    OrchestratorError::Api(format!("getConversationState decode: {error}"))
+                })?;
+        let output: crate::chat::get_conversation_state::Output = serde_json::from_slice(&decoded)
+            .map_err(|error| OrchestratorError::Serialization(error.to_string()))?;
+        Ok(output.state)
+    }
+
+    pub(crate) async fn pending_welcome_for_invitation(
+        &self,
+        conversation_id: &str,
+    ) -> Result<Vec<u8>> {
+        self.get_conversations(100, None).await?;
+        let call = self.authority_for_call()?;
+        self.fetch_pending_welcome(&call, conversation_id).await
     }
 
     async fn fetch_pending_welcome(
@@ -545,9 +544,7 @@ impl BirdApiClient {
             )));
         }
         let welcome = matched.ok_or_else(|| {
-            OrchestratorError::Api(format!(
-                "device-scoped inventory contains no pending Welcome for conversation {conversation_id}"
-            ))
+            OrchestratorError::ServerError { status:404, body:format!("device-scoped inventory contains no pending Welcome for conversation {conversation_id}") }
         })?;
         let mut cache = self.pending_welcomes.lock().unwrap();
         if let Some(existing) = cache.get(conversation_id) {
@@ -757,7 +754,11 @@ impl BirdApiClient {
             }
             after_seq = next_after_seq;
             if !output.has_more || envelopes.len() >= limit as usize {
-                return Ok((envelopes, Some(after_seq.to_string())));
+                // Subscription replay needs the verified ledger high-water on its final
+                // unfiltered page. Filtered sync expects a continuation only if more items exist.
+                let next = (output.has_more || (message_type.is_none() && !envelopes.is_empty()))
+                    .then(|| after_seq.to_string());
+                return Ok((envelopes, next));
             }
         }
         Err(OrchestratorError::Api(format!(
@@ -767,6 +768,48 @@ impl BirdApiClient {
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────
+
+// The v1 service retained ordinary Welcome DTOs without the outer union tag.
+// A request-specific Welcome has different authenticated provenance. Preserve
+// that distinction and leave every nested field to the SDK's strict validator.
+fn tag_legacy_welcome_items(raw: &mut Vec<u8>) -> Result<()> {
+    catbird_mls::chat_v2::transcript::decode_strict_json(raw)
+        .map_err(|error| OrchestratorError::Serialization(error.to_string()))?;
+    let mut page: serde_json::Value = serde_json::from_slice(raw)
+        .map_err(|error| OrchestratorError::Serialization(error.to_string()))?;
+    let Some(items) = page["items"].as_array_mut() else {
+        return Ok(());
+    };
+    let mut changed = false;
+    for item in items {
+        let Some(fields) = item.as_object_mut() else {
+            continue;
+        };
+        if fields.contains_key("$type") || !fields.contains_key("expiresAt") {
+            continue;
+        }
+        let recovery = fields
+            .get("provenance")
+            .and_then(|p| p.as_object())
+            .is_some_and(|p| {
+                p.len() == 2
+                    && p.contains_key("recoveryRequestId")
+                    && p.contains_key("keyPackageRef")
+            });
+        if recovery {
+            fields.insert(
+                "$type".into(),
+                serde_json::Value::String(crate::chat::defs::WelcomeView::TYPE_IDENTIFIER.into()),
+            );
+            changed = true;
+        }
+    }
+    if changed {
+        *raw = serde_json::to_vec(&page)
+            .map_err(|error| OrchestratorError::Serialization(error.to_string()))?;
+    }
+    Ok(())
+}
 
 fn validate_device_inventory_item(device: &crate::chat::defs::DeviceView) -> Result<()> {
     let parsed = uuid::Uuid::parse_str(device.device_id.as_str()).map_err(|_| {
@@ -1589,80 +1632,23 @@ impl BirdApiClient {
     /// Publish a `blue.catbird.chat.device` record to the user's ATProto repo.
     /// This allows other clients to verify that key packages belong to an authorized device.
     /// Mirrors `MLSDeviceRecordService.ensureDeviceRecordPublished` in CatbirdMLSCore.
-    pub async fn ensure_device_record_published(&self, signature_public_key: &[u8]) -> Result<()> {
-        // Check if a device record with this key already exists
-        let existing = self.list_repo_records("blue.catbird.chat.device").await?;
-        let our_key_b64 = B64.encode(signature_public_key);
-
-        for record in &existing {
-            if let Some(value) = record.get("value") {
-                // Check if mlsSignaturePublicKey.$bytes matches our key
-                if let Some(key_obj) = value.get("mlsSignaturePublicKey") {
-                    let key_b64 = key_obj.get("$bytes").and_then(|v| v.as_str()).unwrap_or("");
-                    if key_b64 == our_key_b64 {
-                        tracing::info!("Device record already published");
-                        return Ok(());
-                    }
-                }
-            }
+    pub async fn ensure_device_record_published(&self, device: &str, key: &[u8]) -> Result<()> {
+        const COLLECTION: &str = "blue.catbird.chat.device";
+        let expected_uri = format!("at://{}/{COLLECTION}/{device}", self.did);
+        let has_key = |records: &[serde_json::Value]| {
+            records.iter().any(|row| {
+                row["uri"].as_str() == Some(&expected_uri)
+                    && catbird_mls::client::chat_wire::pds_device_record_matches(&row["value"], key)
+            })
+        };
+        if has_key(&self.list_repo_records(COLLECTION).await?) {
+            return Ok(());
         }
-
-        // Publish new device record
-        let now = Utc::now().to_rfc3339();
-        self.create_repo_record(
-            "blue.catbird.chat.device",
-            &json!({
-                "$type": "blue.catbird.chat.device",
-                "mlsSignaturePublicKey": { "$bytes": our_key_b64 },
-                "algorithm": "ed25519",
-                "createdAt": now,
-            }),
-        )
-        .await?;
-
-        tracing::info!("Published device record to ATProto repo");
-        Ok(())
-    }
-
-    /// List records in the user's repo for a given collection.
-    async fn list_repo_records(&self, collection: &str) -> Result<Vec<serde_json::Value>> {
-        let output = self
+        let body = catbird_mls::client::chat_wire::build_pds_device_put_record_body(
+            &self.did, device, key,
+        )?;
+        let creation = self
             .session
-            .exchange(
-                &self.pds_endpoint,
-                &self.did,
-                &self.app_password,
-                reqwest::Method::GET,
-                "com.atproto.repo.listRecords",
-                &[
-                    ("repo", &self.did),
-                    ("collection", collection),
-                    ("limit", "50"),
-                ],
-                None,
-            )
-            .await?;
-
-        Ok(output
-            .get("records")
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default())
-    }
-
-    /// Create a record in the user's ATProto repo (no atproto-proxy, goes direct to PDS).
-    async fn create_repo_record(
-        &self,
-        collection: &str,
-        record: &serde_json::Value,
-    ) -> Result<serde_json::Value> {
-        let body = json!({
-            "repo": self.did,
-            "collection": collection,
-            "validate": false,
-            "record": record,
-        });
-        self.session
             .exchange(
                 &self.pds_endpoint,
                 &self.did,
@@ -1670,12 +1656,58 @@ impl BirdApiClient {
                 reqwest::Method::POST,
                 "com.atproto.repo.createRecord",
                 &[],
-                Some(petrel::xrpc::XrpcBody::json(
-                    serde_json::to_vec(&body)
-                        .map_err(|e| OrchestratorError::Serialization(e.to_string()))?,
-                )),
+                Some(petrel::xrpc::XrpcBody::json(body)),
             )
-            .await
+            .await;
+        if has_key(&self.list_repo_records(COLLECTION).await?) {
+            return Ok(());
+        }
+        creation?;
+        Err(OrchestratorError::Credential(
+            "device record is not visible at its owner PDS".into(),
+        ))
+    }
+
+    async fn list_repo_records(&self, collection: &str) -> Result<Vec<serde_json::Value>> {
+        let mut records = Vec::new();
+        let mut cursor = None::<String>;
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..20 {
+            let mut query = vec![
+                ("repo", self.did.as_str()),
+                ("collection", collection),
+                ("limit", "100"),
+            ];
+            if let Some(value) = cursor.as_deref() {
+                query.push(("cursor", value));
+            }
+            let output = self
+                .session
+                .exchange(
+                    &self.pds_endpoint,
+                    &self.did,
+                    &self.app_password,
+                    reqwest::Method::GET,
+                    "com.atproto.repo.listRecords",
+                    &query,
+                    None,
+                )
+                .await?;
+            let page = output["records"].as_array().ok_or_else(|| {
+                OrchestratorError::Serialization("invalid repository record list".into())
+            })?;
+            records.extend_from_slice(page);
+            let Some(next) = output["cursor"].as_str() else {
+                return Ok(records);
+            };
+            if next.is_empty() || !seen.insert(next.to_owned()) {
+                break;
+            }
+            cursor = Some(next.to_owned());
+        }
+        Err(OrchestratorError::Api(
+            "device record cursor failed to complete".into(),
+        ))
     }
 
     pub async fn send_typing_indicator(&self, _convo_id: &str, _is_typing: bool) -> Result<()> {

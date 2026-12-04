@@ -938,29 +938,6 @@ impl NestClient {
         Err(AuthorityError::InvalidDeviceResponse)
     }
 
-    pub(crate) async fn get_subscription_ticket_response(
-        &self,
-        snapshot: &AuthoritySnapshot,
-        inventory_session_id: &str,
-        event_cursor: &str,
-    ) -> Result<CleanChatHttpResponse, AuthorityError> {
-        let body = serde_json::to_vec(&serde_json::json!({
-            "actorDeviceId": snapshot.device_id(),
-            "inventorySessionId": inventory_session_id,
-            "eventCursor": event_cursor,
-        }))
-        .map_err(|_| AuthorityError::InvalidDeviceResponse)?;
-        let response = self
-            .post_chat_body(
-                snapshot.session_handle(),
-                snapshot.device_id(),
-                "/xrpc/blue.catbird.chat.getSubscriptionTicket",
-                body,
-            )
-            .await?;
-        clean_chat_http_response(response, snapshot).await
-    }
-
     pub(crate) async fn post_clean_chat_signed_response(
         &self,
         snapshot: &AuthoritySnapshot,

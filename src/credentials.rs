@@ -430,6 +430,10 @@ fn keychain_delete(_account: &str) -> Result<()> {
 
 #[async_trait]
 impl CredentialStore for FileCredentialStore {
+    async fn get_authorized_device_keys(&self, did: &str) -> Result<Option<Vec<Vec<u8>>>> {
+        crate::pds_session::public_device_keys(did).await.map(Some)
+    }
+
     async fn store_signing_key(&self, user_did: &str, key_data: &[u8]) -> Result<()> {
         self.set_bytes(user_did, "signing_key", key_data)
     }
@@ -614,6 +618,21 @@ fn validate_device_uuid(device_uuid: &str) -> Result<()> {
     Ok(())
 }
 
+// The MLS signer emits bare padded base64. Petrel's typed reader takes bytes
+// in data-model form. Adapt the local validation copy, preserving the bytes
+// in the pending request and the exact body used for retries.
+fn normalize_enrollment_bytes(value: Option<&mut petrel_core::Value>) -> Result<()> {
+    if let Some(value) = value {
+        if let petrel_core::Value::String(encoded) = value {
+            let decoded = B64.decode(encoded).map_err(|_| {
+                OrchestratorError::Credential("invalid stored enrollment bytes".into())
+            })?;
+            *value = petrel_core::Value::Bytes(decoded);
+        }
+    }
+    Ok(())
+}
+
 fn prepared_enrollment_binding(
     body: &[u8],
 ) -> Result<Box<crate::chat::defs::DeviceEnrollmentBody>> {
@@ -626,7 +645,18 @@ fn prepared_enrollment_binding(
     // Supply it for local validation, leaving the originally signed bytes intact.
     if let Value::Object(root) = &mut value {
         if let Some(Value::Object(request)) = root.get_mut("signedRequest") {
+            normalize_enrollment_bytes(request.get_mut("signature"))?;
             if let Some(Value::Object(body)) = request.get_mut("body") {
+                normalize_enrollment_bytes(body.get_mut("signaturePublicKey"))?;
+                if let Some(Value::Array(packages)) = body.get_mut("keyPackages") {
+                    for package in packages {
+                        if let Value::Object(fields) = package {
+                            for name in ["bytes", "sha256", "keyPackageRef"] {
+                                normalize_enrollment_bytes(fields.get_mut(name))?;
+                            }
+                        }
+                    }
+                }
                 if !body.contains_key("$type") {
                     body.insert(
                         "$type".to_owned(),
@@ -880,7 +910,7 @@ mod tests {
             hash_ref: vec![2; 32],
             signature_public_key: signer.public().to_vec(),
         };
-        let body: serde_json::Value = serde_json::from_slice(
+        let mut body: serde_json::Value = serde_json::from_slice(
             &crate::enrollment_body(
                 DID,
                 DEVICE,
@@ -891,7 +921,7 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        assert!(body.get("$type").is_none());
+        assert!(body.as_object_mut().unwrap().remove("$type").is_some());
         let bytes = serde_json::to_vec_pretty(&serde_json::json!({
             "signedRequest": {"body": body, "signature": {"$bytes": B64.encode([0; 64])}}
         }))

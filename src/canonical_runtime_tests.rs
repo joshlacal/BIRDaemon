@@ -536,7 +536,15 @@ async fn test_canonical_subscription_ticket_and_websocket_isolation() {
 
     // Prime inventory state
     let _ = client.get_conversations(25, None).await.unwrap();
-    let (ticket, endpoint) = client.get_subscription_ticket().await.unwrap();
+    let request=PreparedRequest{operation:CanonicalOperation::GetSubscriptionTicket, method:"POST".into(),
+        path:"/xrpc/blue.catbird.chat.getSubscriptionTicket".into(),body:Some(serde_json::to_vec(&json!({
+            "actorDeviceId":TEST_DEVICE_ID,"inventorySessionId":"inv-session-123","eventCursor":"cursor+456"
+        })).unwrap())};
+    let response = client.submit_prepared_request(request).await.unwrap();
+    assert_eq!(response.status, 200);
+    let ticket_body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+    let ticket = ticket_body["ticket"].as_str().unwrap();
+    let endpoint = ticket_body["endpoint"].as_str().unwrap();
     nest_task.await.unwrap();
 
     assert_eq!(ticket, "single-use-ds-ticket-token-777");
@@ -549,13 +557,13 @@ async fn test_canonical_subscription_ticket_and_websocket_isolation() {
         let n = stream.read(&mut buf).await.unwrap();
         let req = String::from_utf8_lossy(&buf[..n]);
 
-        assert!(req.contains("ticket=single-use-ds-ticket-token-777"));
+        assert!(req.contains("ticket=single-use-ds-ticket-token-777&cursor=cursor%2B456"));
         assert!(!req.contains(TEST_OPAQUE_SESSION));
         assert!(!req.contains("authorization:"));
     });
 
-    let ws_url = format!("{endpoint}?ticket={ticket}");
-    let _ = tokio_tungstenite::connect_async(&ws_url).await;
+    let ws_url = crate::websocket::subscription_url(endpoint, ticket, "cursor+456").unwrap();
+    let _ = tokio_tungstenite::connect_async(ws_url.as_str()).await;
     ws_server_task.await.unwrap();
 }
 
@@ -1185,6 +1193,43 @@ async fn real_orchestrator_reuses_the_admitted_device_scoped_identity() {
         .store_signing_key(TEST_DID, &signer_bytes)
         .await
         .unwrap();
+    let idempotency_key = uuid::Uuid::new_v4().to_string();
+    let body = crate::enrollment_body(
+        TEST_DID,
+        TEST_DEVICE_ID,
+        &signer_key_id,
+        &idempotency_key,
+        &key_package,
+    )
+    .unwrap();
+    let prepared = catbird_mls::orchestrator::canonical_transport::prepare_signed_request_with(
+        &catbird_mls::orchestrator::CleanChatSigningContext {
+            actor_did: TEST_DID.into(),
+            device_id: TEST_DEVICE_ID.into(),
+            auth_generation: None,
+        },
+        catbird_mls::orchestrator::CanonicalOperation::EnrollDevice,
+        body,
+        |transcript| {
+            mls_context
+                .sign_with_identity_key(scoped_did.clone(), transcript.to_vec())
+                .map_err(|_| catbird_mls::orchestrator::TransportError::Signing)
+        },
+    )
+    .unwrap()
+    .body
+    .unwrap();
+    credentials
+        .begin_pending_enrollment(TEST_DID, TEST_DEVICE_ID, &scoped_did, &idempotency_key)
+        .unwrap();
+    credentials
+        .finalize_pending_enrollment(TEST_DID, &idempotency_key, &prepared)
+        .unwrap();
+    let pending = credentials
+        .get_pending_enrollment(TEST_DID)
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending.prepared_body.as_deref(), Some(prepared.as_slice()));
     credentials
         .install_admitted_device_tuple(TEST_DID, TEST_DEVICE_ID, &scoped_did, 7)
         .unwrap();
