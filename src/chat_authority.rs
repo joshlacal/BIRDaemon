@@ -11,6 +11,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::{STANDARD as B64, URL_SAFE_NO_PAD};
 use base64::Engine as _;
+use openmls_basic_credential::SignatureKeyPair;
 use rand::RngCore;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -718,49 +719,96 @@ impl NestClient {
             .ok_or(AuthorityError::InvalidSessionResponse)
     }
 
-    async fn clean_chat_request(
+    async fn post_chat_body(
         &self,
         session_handle: &str,
         device_id: &str,
-        method: reqwest::Method,
         path: &str,
-        body: Option<Vec<u8>>,
-        query: Option<&[(&str, String)]>,
+        body: Vec<u8>,
     ) -> Result<reqwest::Response, AuthorityError> {
-        let mut request = self
-            .http
-            .request(method, self.endpoint(path)?)
-            .header("Authorization", format!("Bearer {session_handle}"))
-            .header(CHAT_DEVICE_HEADER, device_id);
-        if let Some(query) = query {
-            request = request.query(query);
-        }
-        if let Some(body) = body {
-            request = request
-                .header("Content-Type", "application/json")
-                .body(body);
-        }
-        request.send().await.map_err(|_| AuthorityError::Transport)
+        self.http
+            .post(self.endpoint(path)?)
+            .bearer_auth(session_handle)
+            .header(CHAT_DEVICE_HEADER, device_id)
+            .header("Content-Type", "application/json")
+            .body(body)
+            .send()
+            .await
+            .map_err(|_| AuthorityError::Transport)
     }
 
-    /// Execute one ordinary clean-chat call through Nest. Nest's downstream
-    /// service token and proof never leave this method.
+    async fn signed_read(
+        &self,
+        session: &str,
+        did: &str,
+        device: &str,
+        signer: &SignatureKeyPair,
+        mut url: Url,
+    ) -> Result<CleanChatHttpResponse, AuthorityError> {
+        use catbird_mls::client::chat_wire::{build_chat_read_headers, canonical_query_string};
+        let devices: Vec<_> = url
+            .query_pairs()
+            .filter(|(key, _)| key == "actorDeviceId")
+            .map(|(_, value)| value.into_owned())
+            .collect();
+        match devices.as_slice() {
+            [] => {
+                url.query_pairs_mut().append_pair("actorDeviceId", device);
+            }
+            [value] if value == device => {}
+            _ => return Err(AuthorityError::DeviceMismatch),
+        }
+        let nsid = url
+            .path()
+            .strip_prefix("/xrpc/")
+            .filter(|id| id.starts_with("blue.catbird.chat."))
+            .ok_or(AuthorityError::InvalidUrl)?;
+        let pairs: Vec<_> = url.query_pairs().collect();
+        let query: Vec<_> = pairs
+            .iter()
+            .map(|(k, v)| (k.as_ref(), v.as_ref()))
+            .collect();
+        let headers = build_chat_read_headers(
+            nsid,
+            &canonical_query_string(&query),
+            did,
+            device,
+            signer,
+            chrono::Utc::now().timestamp_millis(),
+        )
+        .map_err(|_| AuthorityError::Unavailable)?;
+        let mut request = self
+            .http
+            .get(url)
+            .bearer_auth(session)
+            .header(CHAT_DEVICE_HEADER, device);
+        for header in headers {
+            request = request.header(header.name, header.value);
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|_| AuthorityError::Transport)?;
+        lossless_http_response(response).await
+    }
+
     pub(crate) async fn get_clean_chat_response(
         &self,
         snapshot: &AuthoritySnapshot,
         path: &str,
+        signer: &SignatureKeyPair,
     ) -> Result<CleanChatHttpResponse, AuthorityError> {
-        let response = self
-            .clean_chat_request(
-                snapshot.session_handle(),
-                snapshot.device_id(),
-                reqwest::Method::GET,
-                path,
-                None,
-                None,
-            )
-            .await?;
-        clean_chat_http_response(response, snapshot).await
+        if signer.public() != snapshot.signer_public_key() {
+            return Err(AuthorityError::DeviceMismatch);
+        }
+        self.signed_read(
+            snapshot.session_handle(),
+            snapshot.actor_did(),
+            snapshot.device_id(),
+            signer,
+            self.endpoint(path)?,
+        )
+        .await
     }
 
     pub(crate) async fn session_info(
@@ -804,13 +852,11 @@ impl NestClient {
     ) -> Result<CleanChatHttpResponse, AuthorityError> {
         validate_device_id(device_id)?;
         let response = self
-            .clean_chat_request(
+            .post_chat_body(
                 session_handle,
                 device_id,
-                reqwest::Method::POST,
                 "/xrpc/blue.catbird.chat.enrollDevice",
-                Some(request_body),
-                None,
+                request_body,
             )
             .await?;
         lossless_http_response(response).await
@@ -820,6 +866,8 @@ impl NestClient {
         &self,
         session_handle: &str,
         device_id: &str,
+        did: &str,
+        signer: &SignatureKeyPair,
     ) -> Result<Vec<DeviceView>, AuthorityError> {
         const MAX_DEVICE_PAGES: usize = 32;
         validate_device_id(device_id)?;
@@ -842,17 +890,11 @@ impl NestClient {
             if let Some(cursor) = request.page_cursor {
                 query.push(("pageCursor", cursor));
             }
+            let mut url = self.endpoint("/xrpc/blue.catbird.chat.getOwnDevices")?;
+            url.query_pairs_mut().extend_pairs(query);
             let response = self
-                .clean_chat_request(
-                    session_handle,
-                    device_id,
-                    reqwest::Method::GET,
-                    "/xrpc/blue.catbird.chat.getOwnDevices",
-                    None,
-                    Some(&query),
-                )
+                .signed_read(session_handle, did, device_id, signer, url)
                 .await?;
-            let response = lossless_http_response(response).await?;
             if !(200..300).contains(&response.status) {
                 return Err(AuthorityError::Remote);
             }
@@ -903,18 +945,17 @@ impl NestClient {
         event_cursor: &str,
     ) -> Result<CleanChatHttpResponse, AuthorityError> {
         let body = serde_json::to_vec(&serde_json::json!({
+            "actorDeviceId": snapshot.device_id(),
             "inventorySessionId": inventory_session_id,
             "eventCursor": event_cursor,
         }))
         .map_err(|_| AuthorityError::InvalidDeviceResponse)?;
         let response = self
-            .clean_chat_request(
+            .post_chat_body(
                 snapshot.session_handle(),
                 snapshot.device_id(),
-                reqwest::Method::POST,
                 "/xrpc/blue.catbird.chat.getSubscriptionTicket",
-                Some(body),
-                None,
+                body,
             )
             .await?;
         clean_chat_http_response(response, snapshot).await
@@ -927,32 +968,11 @@ impl NestClient {
         request_body: Vec<u8>,
     ) -> Result<CleanChatHttpResponse, AuthorityError> {
         let response = self
-            .clean_chat_request(
+            .post_chat_body(
                 snapshot.session_handle(),
                 snapshot.device_id(),
-                reqwest::Method::POST,
                 path,
-                Some(request_body),
-                None,
-            )
-            .await?;
-        clean_chat_http_response(response, snapshot).await
-    }
-
-    pub(crate) async fn get_blob(
-        &self,
-        snapshot: &AuthoritySnapshot,
-        blob_id: &str,
-    ) -> Result<CleanChatHttpResponse, AuthorityError> {
-        let query = [("blobId", blob_id.to_string())];
-        let response = self
-            .clean_chat_request(
-                snapshot.session_handle(),
-                snapshot.device_id(),
-                reqwest::Method::GET,
-                "/xrpc/blue.catbird.chat.getBlob",
-                None,
-                Some(&query),
+                request_body,
             )
             .await?;
         clean_chat_http_response(response, snapshot).await
@@ -1150,7 +1170,15 @@ mod tests {
         let nest = NestClient::new(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
         let server = tokio::spawn(http_fixture(listener, "200 OK", body));
 
-        let devices = nest.own_devices("opaque-session", DEVICE).await.unwrap();
+        let devices = nest
+            .own_devices(
+                "opaque-session",
+                DEVICE,
+                "did:plc:fixture",
+                &SignatureKeyPair::new(openmls_traits::types::SignatureScheme::ED25519).unwrap(),
+            )
+            .await
+            .unwrap();
         server.await.unwrap();
         assert_eq!(devices.len(), 1);
         assert_eq!(devices[0].device_id, DEVICE);
@@ -1194,7 +1222,15 @@ mod tests {
         let base = format!("http://{}/", listener.local_addr().unwrap());
         let nest = NestClient::new(&base).unwrap();
         let port = tokio::spawn(http_fixture(listener, "200 OK", body));
-        let devices = nest.own_devices("opaque-session", DEVICE).await.unwrap();
+        let devices = nest
+            .own_devices(
+                "opaque-session",
+                DEVICE,
+                "did:plc:fixture",
+                &SignatureKeyPair::new(openmls_traits::types::SignatureScheme::ED25519).unwrap(),
+            )
+            .await
+            .unwrap();
         port.await.unwrap();
         assert_eq!(devices[0].key_id, key_id);
 
@@ -1202,7 +1238,13 @@ mod tests {
         let nest = NestClient::new(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
         let port = tokio::spawn(http_fixture(listener, "401 Unauthorized", "{}".into()));
         assert!(matches!(
-            nest.own_devices("opaque-session", DEVICE).await,
+            nest.own_devices(
+                "opaque-session",
+                DEVICE,
+                "did:plc:fixture",
+                &SignatureKeyPair::new(openmls_traits::types::SignatureScheme::ED25519).unwrap()
+            )
+            .await,
             Err(AuthorityError::Remote)
         ));
         port.await.unwrap();
@@ -1274,7 +1316,15 @@ mod tests {
             }
         });
 
-        let devices = nest.own_devices("opaque-session", DEVICE).await.unwrap();
+        let devices = nest
+            .own_devices(
+                "opaque-session",
+                DEVICE,
+                "did:plc:fixture",
+                &SignatureKeyPair::new(openmls_traits::types::SignatureScheme::ED25519).unwrap(),
+            )
+            .await
+            .unwrap();
         server.await.unwrap();
         assert_eq!(devices.len(), 2);
         assert_eq!(devices[1].device_id, DEVICE);

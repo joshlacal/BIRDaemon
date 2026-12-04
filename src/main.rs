@@ -408,7 +408,6 @@ pub(crate) async fn admit_existing_session(
     credentials: &Arc<FileCredentialStore>,
 ) -> Result<AuthoritySnapshot, AuthorityError> {
     let session_info = nest.session_info(session).await?;
-    let devices = nest.own_devices(session, device_id).await?;
     let signer = credentials
         .get_signing_key(did)
         .await
@@ -417,6 +416,7 @@ pub(crate) async fn admit_existing_session(
             serde_json::from_slice::<openmls_basic_credential::SignatureKeyPair>(&key).ok()
         })
         .ok_or(AuthorityError::Unavailable)?;
+    let devices = nest.own_devices(session, device_id, did, &signer).await?;
     let signer_handle = crate::chat_authority::derive_key_id(signer.public());
     let signer_public_key = signer.public().to_vec();
     AuthoritySnapshot::admit(
@@ -482,10 +482,6 @@ async fn reconcile_pending_enrollment(
         .session_info(session)
         .await
         .map_err(|error| anyhow::anyhow!("Nest session reconciliation failed: {error}"))?;
-    let devices = nest
-        .own_devices(session, &pending.device_uuid)
-        .await
-        .map_err(|error| anyhow::anyhow!("Nest getOwnDevices reconciliation failed: {error}"))?;
     let signer = credentials
         .get_signing_key(did)
         .await?
@@ -493,6 +489,10 @@ async fn reconcile_pending_enrollment(
             serde_json::from_slice::<openmls_basic_credential::SignatureKeyPair>(&key).ok()
         })
         .ok_or_else(|| anyhow::anyhow!("pending enrollment signer is unavailable"))?;
+    let devices = nest
+        .own_devices(session, &pending.device_uuid, did, &signer)
+        .await
+        .map_err(|error| anyhow::anyhow!("Nest getOwnDevices reconciliation failed: {error}"))?;
     let signer_handle = crate::chat_authority::derive_key_id(signer.public());
     let signer_public_key = signer.public().to_vec();
     if output.device.key_id.as_str() != signer_handle

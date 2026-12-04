@@ -64,6 +64,26 @@ impl Drop for TempDir {
     }
 }
 
+async fn read_test_credentials(
+    tmp: &TempDir,
+    signer: &SignatureKeyPair,
+) -> Arc<FileCredentialStore> {
+    let store = Arc::new(FileCredentialStore::new(tmp.path().join("creds.json")).unwrap());
+    store
+        .store_signing_key(TEST_DID, &serde_json::to_vec(signer).unwrap())
+        .await
+        .unwrap();
+    store
+        .install_admitted_device_tuple(
+            TEST_DID,
+            TEST_DEVICE_ID,
+            &format!("{TEST_DID}#{TEST_DEVICE_ID}"),
+            7,
+        )
+        .unwrap();
+    store
+}
+
 fn test_snapshot(
     session: &str,
     did: &str,
@@ -202,7 +222,7 @@ async fn test_canonical_read_through_nest_with_bearer_and_device_header() {
 
     let nest = Arc::new(NestClient::new(&base_url).unwrap());
     let tmp = TempDir::new("test-read");
-    let creds = Arc::new(FileCredentialStore::new(tmp.path().join("creds.json")).unwrap());
+    let creds = read_test_credentials(&tmp, &signer).await;
     let atp_session = crate::pds_session::PdsSession::new().unwrap();
 
     let client = BirdApiClient::new(
@@ -224,6 +244,31 @@ async fn test_canonical_read_through_nest_with_bearer_and_device_header() {
         )));
         assert!(req.contains(&format!("authorization: Bearer {TEST_OPAQUE_SESSION}")));
         assert!(req.contains(&format!("{CHAT_DEVICE_HEADER}: {TEST_DEVICE_ID}")));
+
+        let header = |name: &str| {
+            let encoded = req
+                .lines()
+                .find_map(|line| line.strip_prefix(name))
+                .unwrap()
+                .trim();
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(encoded)
+                .unwrap()
+        };
+        let payload = header("catbird-chat-read:");
+        let claim: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+        assert_eq!(
+            claim["query"],
+            format!("actorDeviceId={TEST_DEVICE_ID}&limit=25")
+        );
+        assert_eq!(claim["did"], TEST_DID);
+        assert_eq!(claim["deviceId"], TEST_DEVICE_ID);
+        let transcript = [b"CATBIRD-CHAT-READ\0".as_slice(), payload.as_slice()].concat();
+        let key =
+            ed25519_dalek::VerifyingKey::from_bytes(signer.public().try_into().unwrap()).unwrap();
+        let signature =
+            ed25519_dalek::Signature::from_slice(&header("catbird-chat-read-signature:")).unwrap();
+        key.verify_strict(&transcript, &signature).unwrap();
 
         let body = empty_conversations_json();
         let resp = format!(
@@ -378,7 +423,7 @@ async fn test_canonical_blob_download_through_nest() {
 
     let nest = Arc::new(NestClient::new(&base_url).unwrap());
     let tmp = TempDir::new("test-blob");
-    let creds = Arc::new(FileCredentialStore::new(tmp.path().join("creds.json")).unwrap());
+    let creds = read_test_credentials(&tmp, &signer).await;
     let atp_session = crate::pds_session::PdsSession::new().unwrap();
 
     let client = BirdApiClient::new(
@@ -432,7 +477,7 @@ async fn test_canonical_subscription_ticket_and_websocket_isolation() {
 
     let nest = Arc::new(NestClient::new(&nest_base).unwrap());
     let tmp = TempDir::new("test-ticket");
-    let creds = Arc::new(FileCredentialStore::new(tmp.path().join("creds.json")).unwrap());
+    let creds = read_test_credentials(&tmp, &signer).await;
     let atp_session = crate::pds_session::PdsSession::new().unwrap();
 
     let client = BirdApiClient::new(
@@ -469,6 +514,12 @@ async fn test_canonical_subscription_ticket_and_websocket_isolation() {
         assert!(req2.contains("POST /xrpc/blue.catbird.chat.getSubscriptionTicket"));
         assert!(req2.contains(&format!("authorization: Bearer {TEST_OPAQUE_SESSION}")));
         assert!(req2.contains(&format!("{CHAT_DEVICE_HEADER}: {TEST_DEVICE_ID}")));
+
+        let (_, body) = req2.split_once("\r\n\r\n").unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(body).unwrap()["actorDeviceId"],
+            TEST_DEVICE_ID
+        );
 
         let ticket_body = json!({
             "ticket": "single-use-ds-ticket-token-777",
@@ -525,7 +576,7 @@ async fn test_bearer_never_sent_to_pds_or_ds_and_downstream_tokens_never_enter_b
 
     let nest = Arc::new(NestClient::new(&nest_url).unwrap());
     let tmp = TempDir::new("test-bearer-isolation");
-    let creds = Arc::new(FileCredentialStore::new(tmp.path().join("creds.json")).unwrap());
+    let creds = read_test_credentials(&tmp, &signer).await;
     let atp_session = crate::pds_session::PdsSession::new().unwrap();
 
     let client = BirdApiClient::new(
@@ -613,7 +664,7 @@ async fn ordinary_http_failures_are_preserved_without_invalidating_authority() {
         authority_state.install(snapshot);
         let nest = Arc::new(NestClient::new(&base_url).unwrap());
         let tmp = TempDir::new("ordinary-status");
-        let creds = Arc::new(FileCredentialStore::new(tmp.path().join("creds.json")).unwrap());
+        let creds = read_test_credentials(&tmp, &signer).await;
         let client = BirdApiClient::new(
             "https://pds.example.invalid".into(),
             crate::pds_session::PdsSession::new().unwrap(),
@@ -676,7 +727,7 @@ async fn proven_account_session_expiry_invalidates_but_preserves_response() {
 
     let nest = Arc::new(NestClient::new(&base_url).unwrap());
     let tmp = TempDir::new("test-401");
-    let creds = Arc::new(FileCredentialStore::new(tmp.path().join("creds.json")).unwrap());
+    let creds = read_test_credentials(&tmp, &signer).await;
     let atp_session = crate::pds_session::PdsSession::new().unwrap();
 
     let client = BirdApiClient::new(
@@ -732,7 +783,7 @@ async fn caller_scope_mismatch_fails_before_network_or_authority_mutation() {
     authority_state.install(snapshot);
     let nest = Arc::new(NestClient::new("http://127.0.0.1:9/").unwrap());
     let tmp = TempDir::new("caller-scope");
-    let creds = Arc::new(FileCredentialStore::new(tmp.path().join("creds.json")).unwrap());
+    let creds = read_test_credentials(&tmp, &signer).await;
     let client = BirdApiClient::new(
         "https://pds.example.invalid".into(),
         crate::pds_session::PdsSession::new().unwrap(),
@@ -780,7 +831,7 @@ async fn get_entries_paginates_without_rewinding_and_stops_at_the_explicit_bound
     .with_chat_authority(
         Arc::new(NestClient::new(&base_url).unwrap()),
         authority_state,
-        Arc::new(FileCredentialStore::new(tmp.path().join("creds.json")).unwrap()),
+        read_test_credentials(&tmp, &signer).await,
     );
 
     let server_task = tokio::spawn(async move {
@@ -845,7 +896,7 @@ async fn key_package_stats_paginate_and_count_only_the_admitted_device() {
     .with_chat_authority(
         Arc::new(NestClient::new(&base_url).unwrap()),
         authority_state,
-        Arc::new(FileCredentialStore::new(tmp.path().join("creds.json")).unwrap()),
+        read_test_credentials(&tmp, &signer).await,
     );
 
     let signer_key_id = derive_key_id(signer.public());
@@ -927,7 +978,7 @@ async fn pending_welcome_is_device_fenced_and_never_acknowledged_before_durable_
     .with_chat_authority(
         Arc::new(NestClient::new(&base_url).unwrap()),
         authority_state,
-        Arc::new(FileCredentialStore::new(tmp.path().join("creds.json")).unwrap()),
+        read_test_credentials(&tmp, &signer).await,
     );
 
     let opaque_welcome = b"opaque-mls-welcome-fixture".to_vec();
@@ -1405,7 +1456,7 @@ async fn test_simulated_bot_receive_decrypt_reply_flow() {
 
     let nest = Arc::new(NestClient::new(&base_url).unwrap());
     let tmp = TempDir::new("test-bot-reply");
-    let creds = Arc::new(FileCredentialStore::new(tmp.path().join("creds.json")).unwrap());
+    let creds = read_test_credentials(&tmp, &signer).await;
     let atp_session = crate::pds_session::PdsSession::new().unwrap();
 
     let client = BirdApiClient::new(
