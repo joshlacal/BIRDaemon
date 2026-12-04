@@ -16,22 +16,29 @@ tokio::task_local! {
 
 pub(crate) async fn resume_accepted_welcomes(orch: &BirdOrchestrator, did: &str) -> Result<()> {
     for (room, recovery) in orch.storage().accepted_welcomes()? {
-        match orch
-            .api_client()
-            .pending_welcome_for_invitation(&room, Some(&recovery))
-            .await
-        {
-            Ok(bytes) => {
-                orch.join_or_rejoin_from_available_welcome(&room, bytes)
-                    .await?;
-                crate::initialize_joined_coordinates(orch, orch.credentials(), did).await?;
-                orch.storage().finish_welcome(&room, &recovery)?;
+        let result = async {
+            match orch
+                .api_client()
+                .pending_welcome_for_invitation(&room, Some(&recovery))
+                .await
+            {
+                Ok(bytes) => {
+                    orch.join_or_rejoin_from_available_welcome(&room, bytes)
+                        .await?;
+                    crate::initialize_joined_coordinates(orch, orch.credentials(), did).await?;
+                    orch.storage().finish_welcome(&room, &recovery)?;
+                }
+                Err(catbird_mls::orchestrator::error::OrchestratorError::ServerError {
+                    status: 404,
+                    ..
+                }) => {}
+                Err(error) => return Err(error.into()),
             }
-            Err(catbird_mls::orchestrator::error::OrchestratorError::ServerError {
-                status: 404,
-                ..
-            }) => {}
-            Err(error) => return Err(error.into()),
+            Ok::<(), anyhow::Error>(())
+        }
+        .await;
+        if let Err(error) = result {
+            tracing::warn!(conversation_id=%room,%error,"Accepted Welcome deferred");
         }
     }
     Ok(())

@@ -131,7 +131,16 @@ impl BirdBot {
                 );
                 if let Some(prepared) = job.prepared {
                     let _guard = self.sync.lock().await;
-                    crate::replies::replay(&self.orchestrator, &room, prepared).await?;
+                    crate::replies::REPLY
+                        .scope(
+                            (
+                                self.orchestrator.storage().clone(),
+                                id.clone(),
+                                room.clone(),
+                            ),
+                            crate::replies::replay(&self.orchestrator, &room, prepared),
+                        )
+                        .await?;
                 } else {
                     let response = if let Some(text) = job.response {
                         text
