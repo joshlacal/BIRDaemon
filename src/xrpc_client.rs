@@ -1200,7 +1200,33 @@ impl MLSAPIClient for BirdApiClient {
                             "invalid consent binding".into(),
                         ));
                     }
-                    db.retain_accepted_welcome(&room, id)
+                    use base64::Engine as _;
+                    let next = &body["next"];
+                    let raw = next["groupId"]
+                        .as_str()
+                        .or_else(|| next["groupId"]["$bytes"].as_str())
+                        .ok_or_else(|| {
+                            OrchestratorError::InvalidInput("missing accepted group".into())
+                        })?;
+                    let group = base64::engine::general_purpose::STANDARD
+                        .decode(raw)
+                        .map_err(|e| OrchestratorError::Serialization(e.to_string()))?;
+                    let generation =
+                        next["generation"]
+                            .as_i64()
+                            .filter(|v| *v >= 0)
+                            .ok_or_else(|| {
+                                OrchestratorError::InvalidInput(
+                                    "missing accepted generation".into(),
+                                )
+                            })?;
+                    let version = next["stateVersion"]
+                        .as_i64()
+                        .filter(|v| *v >= 0)
+                        .ok_or_else(|| {
+                            OrchestratorError::InvalidInput("missing accepted version".into())
+                        })?;
+                    db.retain_accepted_welcome(&room, id, &hex::encode(group), generation, version)
                         .map_err(|e| OrchestratorError::Api(e.to_string()))?;
                 }
             }

@@ -208,6 +208,18 @@ async fn main() -> anyhow::Result<()> {
             orchestrator
                 .storage()
                 .initialize_reply_tracking(&device.device_uuid, device.auth_generation)?;
+            use catbird_mls::orchestrator::MlsCryptoContext as _;
+            for room in orchestrator.storage().unseeded_reply_rooms()? {
+                if let Some(raw) = orchestrator
+                    .mls_context()
+                    .read_request_value("entryCursor", &room)?
+                {
+                    let prior = serde_json::from_slice::<u64>(&raw)?;
+                    orchestrator
+                        .storage()
+                        .reply_cursor(&room, Some(prior), prior)?;
+                }
+            }
             initialize_joined_coordinates(&orchestrator, &credentials, &did).await?;
             if let Some(conversation_id) = invitation {
                 let accepted = replies::EXPLICIT_ACCEPT

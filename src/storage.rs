@@ -54,7 +54,10 @@ impl SqliteStorage {
               AND reset_pending=0 AND reset_generation IS NULL AND reset_new_group_id IS NULL
               AND reset_generation_high_water IS NULL AND reset_notified_at_ms IS NULL
               AND quarantine_reason_tag IS NULL AND quarantine_since_ms IS NULL
-              AND lifecycle_generation IS NULL AND lifecycle_state_version IS NULL",
+              AND ((lifecycle_generation IS NULL AND lifecycle_state_version IS NULL)
+                OR EXISTS(SELECT 1 FROM bot_accepted_welcomes w JOIN bot_accounts a USING(owner,device,auth_generation)
+                    WHERE w.owner=conversations.user_did AND w.room=conversations.conversation_id AND w.group_id=conversations.group_id
+                    AND w.generation=conversations.lifecycle_generation AND w.version=conversations.lifecycle_state_version))",
         )?;
         let rows = stmt.query_map([&self.owner_did], |row| {
             Ok((row.get(0)?, row.get(1)?, row.get(2)?))
@@ -82,7 +85,10 @@ impl SqliteStorage {
               AND reset_pending=0 AND reset_generation IS NULL AND reset_new_group_id IS NULL
               AND reset_generation_high_water IS NULL AND reset_notified_at_ms IS NULL
               AND quarantine_reason_tag IS NULL AND quarantine_since_ms IS NULL
-              AND lifecycle_generation IS NULL AND lifecycle_state_version IS NULL",
+              AND ((lifecycle_generation IS NULL AND lifecycle_state_version IS NULL)
+                OR EXISTS(SELECT 1 FROM bot_accepted_welcomes w JOIN bot_accounts a USING(owner,device,auth_generation)
+                    WHERE w.owner=conversations.user_did AND w.room=conversations.conversation_id AND w.group_id=conversations.group_id
+                    AND w.generation=conversations.lifecycle_generation AND w.version=conversations.lifecycle_state_version AND w.generation=?5 AND w.version<?6))",
             rusqlite::params![self.owner_did, id, group, epoch, generation, version],
         )?;
         Ok(changed == 1)
@@ -302,7 +308,7 @@ impl SqliteStorage {
         )?;
         conn.execute_batch("CREATE TABLE IF NOT EXISTS bot_accounts(owner TEXT PRIMARY KEY,device TEXT NOT NULL,auth_generation INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS bot_cursors(owner TEXT NOT NULL,room TEXT NOT NULL,seq INTEGER,PRIMARY KEY(owner,room));
-            CREATE TABLE IF NOT EXISTS bot_accepted_welcomes(owner TEXT NOT NULL,device TEXT NOT NULL,auth_generation INTEGER NOT NULL,room TEXT NOT NULL,recovery TEXT NOT NULL,PRIMARY KEY(owner,device,auth_generation,room));
+            CREATE TABLE IF NOT EXISTS bot_accepted_welcomes(owner TEXT NOT NULL,device TEXT NOT NULL,auth_generation INTEGER NOT NULL,room TEXT NOT NULL,recovery TEXT NOT NULL,group_id TEXT NOT NULL,generation INTEGER NOT NULL,version INTEGER NOT NULL,PRIMARY KEY(owner,device,auth_generation,room));
             CREATE TABLE IF NOT EXISTS bot_replies(owner TEXT NOT NULL,incoming TEXT NOT NULL,device TEXT NOT NULL,auth_generation INTEGER NOT NULL,generation INTEGER,group_id TEXT NOT NULL,prepared BLOB,response TEXT,outgoing TEXT,done INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(owner,incoming), FOREIGN KEY(owner,incoming) REFERENCES messages(owner_did,id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED);")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         let foreign_key_errors: i64 =
@@ -2613,6 +2619,45 @@ mod tests {
         db.initialize_reply_tracking("device-two", 2).unwrap();
         assert!(db.ready_replies().unwrap().is_empty());
         assert_eq!(db.reply_cursor(room, Some(53), 55).unwrap(), 53);
+    }
+
+    #[test]
+    fn late_welcome_advances_only_the_retained_acceptance_predecessor() {
+        let (_, db) = new_temp_storage();
+        db.initialize_reply_tracking("device", 2).unwrap();
+        db.conn.lock().unwrap().execute("INSERT INTO conversations(user_did,conversation_id,group_id,state,epoch,join_method,lifecycle_generation,lifecycle_state_version) VALUES(?1,'room','group','Active',1,'Welcome',0,1)",[&db.owner_did]).unwrap();
+        db.retain_accepted_welcome("room", "operation", "group", 0, 1)
+            .unwrap();
+        assert!(!db
+            .initialize_joined_coordinates("room", "group", 1, 1, 2)
+            .unwrap());
+        assert!(!db
+            .initialize_joined_coordinates("room", "group", 1, 0, 1)
+            .unwrap());
+        db.conn
+            .lock()
+            .unwrap()
+            .execute("UPDATE conversations SET reset_generation_high_water=5", [])
+            .unwrap();
+        assert!(!db
+            .initialize_joined_coordinates("room", "group", 1, 0, 2)
+            .unwrap());
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE conversations SET reset_generation_high_water=NULL",
+                [],
+            )
+            .unwrap();
+        assert!(db
+            .initialize_joined_coordinates("room", "group", 1, 0, 2)
+            .unwrap());
+        assert!(!db
+            .initialize_joined_coordinates("room", "group", 1, 0, 3)
+            .unwrap());
+        db.finish_welcome("room", "operation").unwrap();
+        assert!(db.accepted_welcomes().unwrap().is_empty());
     }
 
     #[test]

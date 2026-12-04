@@ -30,8 +30,15 @@ impl SqliteStorage {
         Ok(())
     }
 
-    pub(crate) fn retain_accepted_welcome(&self, room: &str, recovery: &str) -> anyhow::Result<()> {
-        let rows=self.conn.lock().unwrap().execute("INSERT INTO bot_accepted_welcomes(owner,device,auth_generation,room,recovery) SELECT owner,device,auth_generation,?2,?3 FROM bot_accounts WHERE owner=?1 ON CONFLICT(owner,device,auth_generation,room) DO UPDATE SET recovery=excluded.recovery",(&self.owner_did,room,recovery))?;
+    pub(crate) fn retain_accepted_welcome(
+        &self,
+        room: &str,
+        recovery: &str,
+        group: &str,
+        generation: i64,
+        version: i64,
+    ) -> anyhow::Result<()> {
+        let rows=self.conn.lock().unwrap().execute("INSERT INTO bot_accepted_welcomes(owner,device,auth_generation,room,recovery,group_id,generation,version) SELECT owner,device,auth_generation,?2,?3,?4,?5,?6 FROM bot_accounts WHERE owner=?1 ON CONFLICT(owner,device,auth_generation,room) DO UPDATE SET recovery=excluded.recovery,group_id=excluded.group_id,generation=excluded.generation,version=excluded.version",(&self.owner_did,room,recovery,group,generation,version))?;
         anyhow::ensure!(rows == 1, "missing admitted bot device");
         Ok(())
     }
@@ -46,6 +53,15 @@ impl SqliteStorage {
     pub(crate) fn finish_welcome(&self, room: &str, recovery: &str) -> anyhow::Result<()> {
         self.conn.lock().unwrap().execute("DELETE FROM bot_accepted_welcomes WHERE owner=?1 AND room=?2 AND recovery=?3 AND (device,auth_generation)=(SELECT device,auth_generation FROM bot_accounts WHERE owner=?1)",(&self.owner_did,room,recovery))?;
         Ok(())
+    }
+
+    pub(crate) fn unseeded_reply_rooms(&self) -> anyhow::Result<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut q = conn.prepare("SELECT room FROM bot_cursors WHERE owner=?1 AND seq IS NULL")?;
+        let rooms = q
+            .query_map([&self.owner_did], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rooms)
     }
 
     pub(crate) fn reply_cursor(
