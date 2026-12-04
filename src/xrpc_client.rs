@@ -403,16 +403,19 @@ impl BirdApiClient {
     pub(crate) async fn pending_welcome_for_invitation(
         &self,
         conversation_id: &str,
+        recovery: Option<&str>,
     ) -> Result<Vec<u8>> {
         self.get_conversations(100, None).await?;
         let call = self.authority_for_call()?;
-        self.fetch_pending_welcome(&call, conversation_id).await
+        self.fetch_pending_welcome(&call, conversation_id, recovery)
+            .await
     }
 
     async fn fetch_pending_welcome(
         &self,
         call: &CallAuthority,
         conversation_id: &str,
+        recovery: Option<&str>,
     ) -> Result<Vec<u8>> {
         const MAX_WELCOME_PAGES: usize = 32;
         validate_stable_conversation_id(conversation_id)?;
@@ -485,7 +488,10 @@ impl BirdApiClient {
                         "pending Welcome contains invalid lifecycle coordinates".into(),
                     ));
                 }
-                if welcome.conversation_id.as_str() != conversation_id {
+                if welcome.conversation_id.as_str() != conversation_id
+                    || recovery
+                        .is_some_and(|id| welcome.provenance.recovery_request_id.as_str() != id)
+                {
                     continue;
                 }
                 let opaque_welcome = welcome.opaque_welcome.0.to_vec();
@@ -676,6 +682,7 @@ impl BirdApiClient {
         const MAX_ENTRY_PAGES: usize = 32;
         validate_stable_conversation_id(convo_id)?;
         let mut after_seq = parse_entry_cursor(cursor)?;
+        let start_seq = after_seq;
         if !matches!(message_type, None | Some("app") | Some("commit")) {
             return Err(OrchestratorError::InvalidInput(
                 "getEntries message type must be app, commit, or absent".into(),
@@ -756,7 +763,7 @@ impl BirdApiClient {
             if !output.has_more || envelopes.len() >= limit as usize {
                 // Subscription replay needs the verified ledger high-water on its final
                 // unfiltered page. Filtered sync expects a continuation only if more items exist.
-                let next = (output.has_more || (message_type.is_none() && !envelopes.is_empty()))
+                let next = (output.has_more || (message_type.is_none() && after_seq > start_seq))
                     .then(|| after_seq.to_string());
                 return Ok((envelopes, next));
             }
@@ -1177,6 +1184,43 @@ impl MLSAPIClient for BirdApiClient {
     async fn submit_prepared_request(&self, request: PreparedRequest) -> Result<GatewayResponse> {
         let call = self.authority_for_call()?;
         validate_prepared_request_scope(&request, &call.snapshot)?;
+        if request.operation == CanonicalOperation::AcceptConversation {
+            if let Ok((db, room)) = crate::replies::EXPLICIT_ACCEPT.try_with(Clone::clone) {
+                let value: serde_json::Value =
+                    serde_json::from_slice(request.body.as_deref().unwrap_or_default())
+                        .map_err(|e| OrchestratorError::Serialization(e.to_string()))?;
+                let body = &value["signedRequest"]["body"];
+                if let Some(id) = body["recoveryRequestId"].as_str() {
+                    if body["prior"]["conversationId"] != room
+                        || uuid::Uuid::parse_str(id)
+                            .ok()
+                            .is_none_or(|id| id.get_version_num() != 4)
+                    {
+                        return Err(OrchestratorError::InvalidInput(
+                            "invalid consent binding".into(),
+                        ));
+                    }
+                    db.retain_accepted_welcome(&room, id)
+                        .map_err(|e| OrchestratorError::Api(e.to_string()))?;
+                }
+            }
+        }
+        let journal = if request.operation == CanonicalOperation::SendMessage {
+            crate::replies::REPLY.try_with(Clone::clone).ok()
+        } else {
+            None
+        };
+        let prepared_body = if let Some((db, id, room)) = &journal {
+            let bytes = request
+                .body
+                .as_ref()
+                .ok_or_else(|| OrchestratorError::Api("empty reply".into()))?;
+            db.record_prepared(id, room, bytes)
+                .map_err(|e| OrchestratorError::Api(e.to_string()))?;
+            Some(bytes.clone())
+        } else {
+            None
+        };
         let PreparedRequest {
             method, path, body, ..
         } = request;
@@ -1209,6 +1253,17 @@ impl MLSAPIClient for BirdApiClient {
                 )))
             }
         };
+        if let (Some((db, id, _)), Some(bytes)) = (journal, prepared_body) {
+            if matches!(response.status, 400 | 409)
+                && serde_json::from_slice::<serde_json::Value>(&response.body)
+                    .ok()
+                    .and_then(|v| v["error"].as_str().map(str::to_owned))
+                    .is_some_and(|code| matches!(code.as_str(), "StaleCoordinates" | "StaleSend"))
+            {
+                db.clear_refused(&id, &bytes)
+                    .map_err(|e| OrchestratorError::Api(e.to_string()))?;
+            }
+        }
         self.observe_remote_binding_failure(&call, &response);
         Ok(GatewayResponse {
             status: response.status,
@@ -1359,7 +1414,7 @@ impl MLSAPIClient for BirdApiClient {
 
     async fn get_welcome(&self, convo_id: &str) -> Result<Vec<u8>> {
         let call = self.authority_for_call()?;
-        let _ = self.fetch_pending_welcome(&call, convo_id).await?;
+        let _ = self.fetch_pending_welcome(&call, convo_id, None).await?;
         Err(OrchestratorError::Api(
             "pending Welcome is cached but cannot be delivered: shared core has no post-join acknowledgement hook, and acknowledging before durable MLS join is forbidden"
                 .into(),

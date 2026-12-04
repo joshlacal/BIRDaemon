@@ -11,6 +11,8 @@ use catbird_mls::orchestrator::error::{OrchestratorError, Result};
 use catbird_mls::orchestrator::storage::MLSStorageBackend;
 use catbird_mls::orchestrator::types::*;
 
+pub(crate) mod replies;
+
 pub struct SqliteStorage {
     conn: Mutex<Connection>,
     owner_did: String,
@@ -298,6 +300,10 @@ impl SqliteStorage {
             "CREATE INDEX IF NOT EXISTS idx_messages_convo
              ON messages(owner_did, conversation_id, sequence_number);",
         )?;
+        conn.execute_batch("CREATE TABLE IF NOT EXISTS bot_accounts(owner TEXT PRIMARY KEY,device TEXT NOT NULL,auth_generation INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS bot_cursors(owner TEXT NOT NULL,room TEXT NOT NULL,seq INTEGER,PRIMARY KEY(owner,room));
+            CREATE TABLE IF NOT EXISTS bot_accepted_welcomes(owner TEXT NOT NULL,device TEXT NOT NULL,auth_generation INTEGER NOT NULL,room TEXT NOT NULL,recovery TEXT NOT NULL,PRIMARY KEY(owner,device,auth_generation,room));
+            CREATE TABLE IF NOT EXISTS bot_replies(owner TEXT NOT NULL,incoming TEXT NOT NULL,device TEXT NOT NULL,auth_generation INTEGER NOT NULL,generation INTEGER,group_id TEXT NOT NULL,prepared BLOB,response TEXT,outgoing TEXT,done INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(owner,incoming), FOREIGN KEY(owner,incoming) REFERENCES messages(owner_did,id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED);")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         let foreign_key_errors: i64 =
             conn.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |row| {
@@ -2123,16 +2129,30 @@ impl MLSStorageBackend for SqliteStorage {
     // -- Messages --
 
     async fn store_message(&self, message: &Message) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction().map_err(Self::map_err)?;
         let delivery_json = message
             .delivery_status
             .as_ref()
             .and_then(|ds| serde_json::to_string(ds).ok());
-        conn.execute(
-            "INSERT OR REPLACE INTO messages
+        if !message.is_own && message.has_displayable_body() {
+            tx.execute("INSERT OR IGNORE INTO bot_replies(owner,incoming,device,auth_generation,generation,group_id)
+                SELECT ?1,?2,a.device,a.auth_generation,c.lifecycle_generation,c.group_id FROM bot_accounts a
+                JOIN conversations c ON c.user_did=a.owner AND c.conversation_id=?3
+                LEFT JOIN bot_cursors b ON b.owner=a.owner AND b.room=c.conversation_id
+                WHERE a.owner=?1 AND (b.room IS NULL OR b.seq<?4) AND NOT EXISTS(SELECT 1 FROM messages WHERE owner_did=?1 AND id=?2)",
+              (&self.owner_did,&message.id,&message.conversation_id,message.sequence_number)).map_err(Self::map_err)?;
+        }
+        tx.execute(
+            "INSERT INTO messages
              (owner_did, id, conversation_id, source_conversation_id, sender_did, text,
               timestamp, epoch, sequence_number, is_own, delivery_status_json, payload_json)
-             VALUES (?1, ?2, ?3, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+             VALUES (?1, ?2, ?3, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(owner_did,id) DO UPDATE SET conversation_id=excluded.conversation_id,
+                source_conversation_id=excluded.source_conversation_id,sender_did=excluded.sender_did,
+                text=excluded.text,timestamp=excluded.timestamp,epoch=excluded.epoch,
+                sequence_number=excluded.sequence_number,is_own=excluded.is_own,
+                delivery_status_json=excluded.delivery_status_json,payload_json=excluded.payload_json",
             rusqlite::params![
                 self.owner_did,
                 message.id,
@@ -2148,6 +2168,10 @@ impl MLSStorageBackend for SqliteStorage {
             ],
         )
         .map_err(Self::map_err)?;
+        if message.is_own {
+            tx.execute("UPDATE bot_replies SET done=1,prepared=NULL,response=NULL WHERE owner=?1 AND outgoing=?2",(&self.owner_did,&message.id)).map_err(Self::map_err)?;
+        }
+        tx.commit().map_err(Self::map_err)?;
         Ok(())
     }
 
@@ -2531,6 +2555,64 @@ mod tests {
         let storage =
             SqliteStorage::new(path.clone(), "did:plc:storage-test-owner").expect("open storage");
         (path, storage)
+    }
+
+    #[tokio::test]
+    async fn reply_tracking_resumes_once_and_preserves_historical_and_device_fences() {
+        let (path, db) = new_temp_storage();
+        let owner = db.owner_did.clone();
+        let room = "quiet-room";
+        db.conn.lock().unwrap().execute("INSERT INTO conversations(user_did,conversation_id,group_id,state,epoch,join_method,lifecycle_generation,lifecycle_state_version) VALUES(?1,?2,'abc','Active',2,'Welcome',1,1)",(&owner,room)).unwrap();
+        db.initialize_reply_tracking("device-one", 1).unwrap();
+        assert_eq!(db.reply_cursor(room, None, 50).unwrap(), 50);
+        let message = |id: &str, seq: u64, is_own: bool| Message {
+            id: id.into(),
+            conversation_id: room.into(),
+            sender_did: if is_own {
+                owner.clone()
+            } else {
+                "did:plc:peer".into()
+            },
+            text: "fixture".into(),
+            timestamp: Utc::now(),
+            epoch: 2,
+            sequence_number: seq,
+            is_own,
+            delivery_status: None,
+            payload_json: None,
+        };
+        db.store_message(&message("old", 42, false)).await.unwrap();
+        db.store_message(&message("input", 51, false))
+            .await
+            .unwrap();
+        db.store_message(&message("input", 51, false))
+            .await
+            .unwrap();
+        assert_eq!(db.ready_replies().unwrap().len(), 1);
+        db.record_response("input", "response").unwrap();
+        let signed = |id: &str| {
+            serde_json::to_vec(&serde_json::json!({"signedRequest":{"body":{"actorDid":owner,"prior":{"conversationId":room},"messageId":id}}})).unwrap()
+        };
+        let req = signed("output");
+        db.record_prepared("input", room, &req).unwrap();
+        assert!(db.record_prepared("input", room, &signed("other")).is_err());
+        drop(db);
+        let db = SqliteStorage::new(path, &owner).unwrap();
+        db.initialize_reply_tracking("device-one", 1).unwrap();
+        let job = db.ready_replies().unwrap().pop().unwrap();
+        assert_eq!(job.response.as_deref(), Some("response"));
+        assert_eq!(job.prepared.as_deref(), Some(req.as_slice()));
+        db.store_message(&message("output", 52, true))
+            .await
+            .unwrap();
+        db.store_message(&message("input", 51, false))
+            .await
+            .unwrap();
+        assert!(db.ready_replies().unwrap().is_empty());
+        db.store_message(&message("next", 53, false)).await.unwrap();
+        db.initialize_reply_tracking("device-two", 2).unwrap();
+        assert!(db.ready_replies().unwrap().is_empty());
+        assert_eq!(db.reply_cursor(room, Some(53), 55).unwrap(), 53);
     }
 
     #[test]

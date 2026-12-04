@@ -23,3 +23,5 @@ Runtime data paths, environment variables, and `config.json` fields are detailed
 Set `BIRD_DATA_DIR` to an isolated directory to run a separate daemon configuration. That directory contains the configuration, app-password file and local MLS state. The macOS Keychain still stores the Nest session for the account DID. Use a distinct account when qualifying a second profile.
 
 To accept a group invitation, stop the running daemon and run `bird-daemon --accept-invitation <conversation-uuid>` against the same profile. Restart `bird-daemon` after it reports acceptance.
+
+The daemon resumes accepted group Welcomes and checks joined-room history when reconnecting. Replies are queued with their incoming messages. If a process stops during delivery, the daemon retries the same signed reply and verifies its own encrypted entry. On an existing profile, rooms with a saved SDK cursor resume there. Rooms without one start at the first authenticated snapshot after upgrade.
