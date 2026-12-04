@@ -100,10 +100,14 @@ async fn main() -> anyhow::Result<()> {
     let invalidation_credentials = credentials.clone();
     let invalidation_did = did.clone();
     let authority_state = Arc::new(AuthorityState::with_invalidation_hook(Arc::new(
-        move || {
-            invalidation_credentials
-                .clear_clean_chat_authority(&invalidation_did)
-                .map_err(|_| AuthorityError::Unavailable)
+        move |reason| {
+            let result = match reason {
+                crate::chat_authority::InvalidationReason::LoggedOut => {
+                    invalidation_credentials.delete_opaque_chat_session(&invalidation_did)
+                }
+                _ => invalidation_credentials.clear_clean_chat_authority(&invalidation_did),
+            };
+            result.map_err(|_| AuthorityError::Unavailable)
         },
     )));
     let nest = match std::env::var("BIRD_NEST_BASE_URL") {
@@ -297,8 +301,7 @@ type BirdOrchestrator =
 
 /// Restore only a protected opaque Nest session after restart, and admit it
 /// only after both `/auth/session` and `getOwnDevices` prove the exact tuple.
-/// Any mismatch clears the local authority and starts a fresh purpose-bound
-/// browser enrollment; it never falls back to PDS bearer auth.
+/// A definitive Nest session expiration renews the login and revalidates the saved device.
 async fn establish_or_restore_authority(
     nest: Arc<NestClient>,
     authority_state: Arc<AuthorityState>,
@@ -307,61 +310,62 @@ async fn establish_or_restore_authority(
     orchestrator: &Arc<BirdOrchestrator>,
     credentials: &Arc<FileCredentialStore>,
 ) -> anyhow::Result<()> {
-    let persisted_session = credentials.get_opaque_chat_session(did)?;
-    let persisted_tuple = credentials.get_admitted_device_tuple(did);
-    let pending_enrollment = credentials.get_pending_enrollment(did);
-    if let (Some(session), Ok(Some(tuple)), Ok(None)) =
-        (&persisted_session, &persisted_tuple, &pending_enrollment)
-    {
-        if let Ok(snapshot) = admit_existing_session(
+    let tuple = credentials.get_admitted_device_tuple(did)?;
+    let pending = credentials.get_pending_enrollment(did)?;
+    anyhow::ensure!(
+        tuple.is_none() || pending.is_none(),
+        "conflicting saved enrollment state"
+    );
+    let session = credentials.get_opaque_chat_session(did)?;
+    let saved = match session {
+        Some(session) => match nest.session_info(&session).await {
+            Ok(info) => Some((session, info)),
+            Err(AuthorityError::SessionExpired) => None,
+            Err(error) => return Err(error.into()),
+        },
+        None => None,
+    };
+    let (session, session_info) = match saved {
+        Some(pair) => pair,
+        None => {
+            let session = nest.establish_session(handle).await?;
+            let info = nest.session_info(&session).await?;
+            anyhow::ensure!(
+                info.did == did,
+                "Nest browser account does not match daemon DID"
+            );
+            credentials.store_opaque_chat_session(did, &session)?;
+            (session, info)
+        }
+    };
+    anyhow::ensure!(
+        session_info.did == did,
+        "saved Nest account does not match daemon DID"
+    );
+    if let Some(tuple) = tuple {
+        let snapshot = admit_validated_session(
             &nest,
-            session,
+            &session,
+            &session_info,
             did,
             &tuple.device_uuid,
             tuple.auth_generation,
             credentials,
         )
-        .await
-        {
-            authority_state.install(snapshot);
-            prepare_admitted_device_runtime(orchestrator, credentials, did).await?;
-            return Ok(());
-        }
+        .await?;
+        authority_state.install(snapshot);
+        return prepare_admitted_device_runtime(orchestrator, credentials, did).await;
     }
-    if let (Some(session), Ok(None), Ok(Some(pending))) =
-        (&persisted_session, &persisted_tuple, &pending_enrollment)
-    {
+    if let Some(pending) = pending {
         if pending.prepared_body.is_some() {
             let snapshot =
-                reconcile_pending_enrollment(&nest, session, did, pending, credentials).await?;
+                reconcile_pending_enrollment(&nest, &session, did, &pending, credentials).await?;
             authority_state.install(snapshot);
-            prepare_admitted_device_runtime(orchestrator, credentials, did).await?;
-            return Ok(());
+            return prepare_admitted_device_runtime(orchestrator, credentials, did).await;
         }
+        // No request bytes were persisted or sent before this incomplete preparation.
+        credentials.clear_clean_chat_binding(did)?;
     }
-    if persisted_session.is_some()
-        || !matches!(persisted_tuple, Ok(None))
-        || !matches!(pending_enrollment, Ok(None))
-    {
-        // A session without one complete admitted tuple (or vice versa) has no
-        // authority after restart. Clear both halves before a new enrollment.
-        credentials.clear_clean_chat_authority(did)?;
-    }
-
-    let session = nest
-        .establish_session(handle)
-        .await
-        .map_err(|_| anyhow::anyhow!("purpose-bound Nest browser enrollment failed"))?;
-    let session_info = nest
-        .session_info(&session)
-        .await
-        .map_err(|_| anyhow::anyhow!("Nest session admission failed"))?;
-    if session_info.did != did {
-        return Err(anyhow::anyhow!(
-            "Nest browser account does not match daemon DID"
-        ));
-    }
-    credentials.store_opaque_chat_session(did, &session)?;
 
     // The v2 device identifier is fresh for every enrollment attempt. It is
     // never read from or reused from the legacy mlsChat credential map.
@@ -522,6 +526,7 @@ async fn prepare_admitted_device_runtime(
         .map_err(|error| anyhow::anyhow!("device-scoped key-package replenishment failed: {error}"))
 }
 
+#[cfg(test)]
 pub(crate) async fn admit_existing_session(
     nest: &NestClient,
     session: &str,
@@ -531,6 +536,27 @@ pub(crate) async fn admit_existing_session(
     credentials: &Arc<FileCredentialStore>,
 ) -> Result<AuthoritySnapshot, AuthorityError> {
     let session_info = nest.session_info(session).await?;
+    admit_validated_session(
+        nest,
+        session,
+        &session_info,
+        did,
+        device_id,
+        generation,
+        credentials,
+    )
+    .await
+}
+
+async fn admit_validated_session(
+    nest: &NestClient,
+    session: &str,
+    session_info: &crate::chat_authority::SessionInfo,
+    did: &str,
+    device_id: &str,
+    generation: i64,
+    credentials: &Arc<FileCredentialStore>,
+) -> Result<AuthoritySnapshot, AuthorityError> {
     let signer = credentials
         .get_signing_key(did)
         .await
@@ -544,7 +570,7 @@ pub(crate) async fn admit_existing_session(
     let signer_public_key = signer.public().to_vec();
     AuthoritySnapshot::admit(
         session.to_owned(),
-        &session_info,
+        session_info,
         did,
         &devices,
         device_id,
