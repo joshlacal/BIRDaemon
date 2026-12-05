@@ -128,6 +128,97 @@ impl PdsSession {
     }
 }
 
+/// Resolve the owner's repository independently of the chat server. This
+/// client has no auth provider and sends no secret to a peer's PDS.
+pub(crate) async fn public_device_keys(did: &str) -> Result<Vec<Vec<u8>>> {
+    let failure = |error: &dyn std::fmt::Display| OrchestratorError::Credential(error.to_string());
+    let transport = Arc::new(ReqwestTransport::new().map_err(|e| failure(&e))?);
+    let resolver = IdentityResolver::new(
+        transport.clone(),
+        HickoryResolver::system().map_err(|e| failure(&e))?,
+        Default::default(),
+    );
+    let pds = resolver
+        .resolve_did_to_pds_url(did)
+        .await
+        .map_err(|e| failure(&e))?;
+    let client = XrpcClient::new(pds, transport).map_err(|e| failure(&e))?;
+    let mut public_options = petrel::net::SendOptions::new();
+    public_options.anonymous = true;
+    public_options.max_response_bytes = Some(512 * 1024);
+    let options = CallOptions {
+        redirects: RedirectPolicy::Never,
+        transport: public_options,
+        ..Default::default()
+    };
+    let mut cursor = None::<String>;
+    let mut seen = std::collections::HashSet::new();
+    let mut keys = std::collections::BTreeSet::new();
+    for _ in 0..20 {
+        let mut query = vec![
+            ("repo", did),
+            ("collection", crate::chat::device::NSID),
+            ("limit", "100"),
+        ];
+        if let Some(c) = cursor.as_deref() {
+            query.push(("cursor", c));
+        }
+        let res = client
+            .exchange(
+                reqwest::Method::GET,
+                "com.atproto.repo.listRecords",
+                query,
+                None,
+                &options,
+            )
+            .await
+            .map_err(|e| failure(&e))?;
+        if !res.status().is_success() {
+            return Err(failure(&format!(
+                "device repository returned {}",
+                res.status()
+            )));
+        }
+        let page: serde_json::Value =
+            serde_json::from_slice(res.body()).map_err(|e| failure(&e))?;
+        let rows = page["records"]
+            .as_array()
+            .filter(|rows| rows.len() <= 100)
+            .ok_or_else(|| failure(&"invalid device repository page"))?;
+        for row in rows {
+            let uri = petrel_core::AtUri::parse(row["uri"].as_str().unwrap_or_default())
+                .map_err(|e| failure(&e))?;
+            if uri.is_space()
+                || uri.authority().as_str() != did
+                || uri.collection().map(|n| n.as_str()) != Some(crate::chat::device::NSID)
+                || uri.rkey().is_none()
+                || row["value"]["$type"] != crate::chat::device::NSID
+            {
+                return Err(failure(
+                    &"device record belongs to another repository or collection",
+                ));
+            }
+            let record: crate::chat::device::Device =
+                serde_json::from_value(row["value"].clone()).map_err(|e| failure(&e))?;
+            if record.algorithm == "ed25519" && record.mls_signature_public_key.0.len() == 32 {
+                keys.insert(record.mls_signature_public_key.0);
+            }
+        }
+        if page["cursor"].is_null() {
+            return Ok(keys.into_iter().collect());
+        }
+        let next = page["cursor"]
+            .as_str()
+            .filter(|c| !c.is_empty() && c.len() <= 2048)
+            .ok_or_else(|| failure(&"invalid device repository cursor"))?;
+        if !seen.insert(next.to_owned()) {
+            break;
+        }
+        cursor = Some(next.to_owned());
+    }
+    Err(failure(&"device repository pagination did not complete"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -44,6 +44,24 @@ mod pds_session;
 async fn main() -> anyhow::Result<()> {
     tls::install_crypto_provider();
 
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    let invitation = match arguments.as_slice() {
+        [] => None,
+        [flag] if flag == "--help" || flag == "-h" => {
+            println!("bird-daemon [--accept-invitation <conversation-uuid>]\nRun the bot, or accept one invitation and exit.");
+            return Ok(());
+        }
+        [flag, id] if flag == "--accept-invitation" => {
+            let parsed = uuid::Uuid::parse_str(id)?;
+            anyhow::ensure!(
+                parsed.get_version_num() == 4 && parsed.to_string() == *id,
+                "expected a canonical conversation UUID"
+            );
+            Some(id.as_str())
+        }
+        _ => anyhow::bail!("expected bird-daemon [--accept-invitation <conversation-uuid>]"),
+    };
+
     // Init tracing
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -163,6 +181,10 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!("Orchestrator initialized");
 
     let Some(nest) = nest else {
+        anyhow::ensure!(
+            invitation.is_none(),
+            "accepting an invitation requires BIRD_NEST_BASE_URL"
+        );
         tracing::warn!(
             "Clean-chat authority disabled: BIRD_NEST_BASE_URL is not configured; chat bot loop will not start"
         );
@@ -179,6 +201,43 @@ async fn main() -> anyhow::Result<()> {
     .await
     {
         Ok(()) => {
+            initialize_joined_coordinates(&orchestrator, &credentials, &did).await?;
+            if let Some(conversation_id) = invitation {
+                orchestrator.accept_conversation(conversation_id).await?;
+                tracing::info!(conversation_id, "Invitation accepted");
+                let mut joined = false;
+                for delay in [0, 4, 12, 30] {
+                    tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
+                    match api_client
+                        .pending_welcome_for_invitation(conversation_id)
+                        .await
+                    {
+                        Ok(welcome) => {
+                            orchestrator
+                                .join_or_rejoin_from_available_welcome(conversation_id, welcome)
+                                .await?;
+                            initialize_joined_coordinates(&orchestrator, &credentials, &did)
+                                .await?;
+                            joined = true;
+                            tracing::info!(conversation_id, "Joined invited group");
+                            break;
+                        }
+                        Err(catbird_mls::orchestrator::error::OrchestratorError::ServerError {
+                            status: 404,
+                            ..
+                        }) => continue,
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                if !joined {
+                    tracing::info!(
+                        conversation_id,
+                        "Invitation accepted; awaiting the owner’s Welcome"
+                    );
+                }
+                orchestrator.shutdown().await;
+                return Ok(());
+            }
             tracing::info!("Clean-chat authority established; starting BIRD bot loop");
             let llm = crate::bridge_client::BridgeClient::new("http://127.0.0.1:8789");
             let bot = crate::bot::BirdBot::new(
@@ -190,10 +249,10 @@ async fn main() -> anyhow::Result<()> {
             );
             bot.run().await?;
         }
-        Err(error) => tracing::warn!(
-            error = %error,
-            "Clean-chat authority unavailable; chat bot loop disabled"
-        ),
+        Err(error) => {
+            orchestrator.shutdown().await;
+            return Err(error.context("could not establish chat authority"));
+        }
     }
 
     Ok(())
@@ -339,7 +398,7 @@ async fn establish_or_restore_authority(
             enrollment_body,
         )
         .await
-        .map_err(|_| anyhow::anyhow!("Task 1 refused the v2 enrollment transcript"))?;
+        .map_err(|error| anyhow::anyhow!("could not sign device enrollment: {error}"))?;
     if prepared.operation != CanonicalOperation::EnrollDevice
         || prepared.method != "POST"
         || prepared.path != CanonicalOperation::EnrollDevice.path()
@@ -351,20 +410,6 @@ async fn establish_or_restore_authority(
     let body = prepared
         .body
         .ok_or_else(|| anyhow::anyhow!("Task 1 returned an empty enrollment body"))?;
-    let typed: crate::chat::enroll_device::Input =
-        serde_json::from_slice(&body).map_err(|error| {
-            anyhow::anyhow!("prepared enrollment is not generated DTO JSON: {error}")
-        })?;
-    let crate::chat::defs::SignedDeviceEnrollmentBody::DeviceEnrollmentBody(binding) =
-        &typed.signed_request.body;
-    if binding.idempotency_key.as_str() != idempotency_key
-        || binding.actor_did.as_str() != did
-        || binding.device_id.as_str() != device_id
-    {
-        return Err(anyhow::anyhow!(
-            "prepared enrollment escaped its durable account/device/idempotency binding"
-        ));
-    }
     credentials.finalize_pending_enrollment(did, &idempotency_key, &body)?;
     let pending = credentials
         .get_pending_enrollment(did)?
@@ -373,6 +418,77 @@ async fn establish_or_restore_authority(
         reconcile_pending_enrollment(&nest, &session, did, &pending, credentials).await?;
     authority_state.install(admitted);
     prepare_admitted_device_runtime(orchestrator, credentials, did).await?;
+    Ok(())
+}
+
+async fn initialize_joined_coordinates(
+    orchestrator: &BirdOrchestrator,
+    credentials: &FileCredentialStore,
+    did: &str,
+) -> anyhow::Result<()> {
+    use catbird_mls::orchestrator::mls_provider::MlsCryptoContext;
+    let groups = orchestrator.storage().joined_groups_missing_coordinates()?;
+    if groups.is_empty() {
+        return Ok(());
+    }
+    let device = credentials
+        .get_admitted_device_tuple(did)?
+        .ok_or_else(|| anyhow::anyhow!("admitted device is missing"))?;
+    for (id, group_hex, epoch) in groups {
+        let state = match orchestrator
+            .api_client()
+            .current_conversation_state(&id)
+            .await
+        {
+            Ok(state) => state,
+            Err(catbird_mls::orchestrator::error::OrchestratorError::ServerError {
+                status: 403 | 404,
+                ..
+            }) => {
+                tracing::warn!(conversation_id=%id,"Joined conversation is no longer accessible");
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let c = &state.coordinates;
+        let group = c.group_id.0.clone();
+        let native = orchestrator.mls_context();
+        if c.conversation_id.as_str() != id
+            || c.lifecycle.as_str() != "active"
+            || hex::encode(&group) != group_hex
+            || u64::try_from(c.epoch).ok() != Some(epoch)
+            || !state
+                .participants
+                .iter()
+                .any(|p| p.user_did.as_str() == did && p.status.as_str() == "active")
+            || !state.leaves.iter().any(|l| {
+                l.user_did.as_str() == did
+                    && l.device_id.as_str() == device.device_uuid
+                    && l.device_status.as_str() == "active"
+            })
+            || !native.group_exists(group.clone())
+            || native.get_epoch(group.clone())? != epoch
+            || !native.group_is_active(group.clone())?
+            || !native
+                .group_member_identities(group.clone())?
+                .iter()
+                .any(|leaf| leaf.as_slice() == device.mls_did.as_bytes())
+            || native.get_confirmation_tag(group.clone())? != c.confirmation_tag.0
+            || native.get_group_context_hash(group)? != c.group_context_hash.0
+        {
+            tracing::warn!(conversation_id=%id,"Stored Welcome membership differs from current conversation state");
+            continue;
+        }
+        if orchestrator.storage().initialize_joined_coordinates(
+            &id,
+            &group_hex,
+            epoch,
+            c.generation,
+            c.state_version,
+        )? {
+            tracing::info!(conversation_id=%id,"Restored lifecycle coordinates for verified Welcome membership");
+        }
+    }
     Ok(())
 }
 
@@ -393,6 +509,13 @@ async fn prepare_admitted_device_runtime(
             "shared orchestrator selected a different MLS device identity"
         ));
     }
+    let public_key = orchestrator
+        .mls_context()
+        .identity_public_key(admitted.mls_did)?;
+    orchestrator
+        .api_client()
+        .ensure_device_record_published(&admitted.device_uuid, &public_key)
+        .await?;
     orchestrator
         .replenish_if_needed()
         .await
@@ -574,6 +697,8 @@ fn enrollment_body(
         signed_at,
         extra_data: None,
     };
-    catbird_mls::atproto::json::to_vec(&body)
-        .map_err(|error| anyhow::anyhow!("failed to serialize generated enrollment DTO: {error}"))
+    catbird_mls::atproto::json::to_vec(
+        &crate::chat::defs::SignedDeviceEnrollmentBody::DeviceEnrollmentBody(Box::new(body)),
+    )
+    .map_err(|error| anyhow::anyhow!("failed to serialize generated enrollment DTO: {error}"))
 }

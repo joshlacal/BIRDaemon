@@ -1,35 +1,23 @@
 //! Bot logic: ties together MLS orchestrator, WebSocket, LLM client, and event loop.
 
 use base64::Engine;
-use chrono::Utc;
-use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::sync::Mutex;
-use tokio::time::Instant;
 
 use catbird_mls::blob_crypto::decrypt_blob;
-use catbird_mls::orchestrator::{IncomingEnvelope, MLSOrchestrator, MLSStorageBackend};
+use catbird_mls::orchestrator::{MLSOrchestrator, Message};
 use catbird_mls::MLSContext;
 
 use crate::bridge_client::BridgeClient;
 use crate::config::BirdConfig;
 use crate::credentials::FileCredentialStore;
 use crate::storage::SqliteStorage;
-use crate::websocket::{MlsEvent, MlsWebSocket};
+use crate::websocket::MlsWebSocket;
 use crate::xrpc_client::BirdApiClient;
 use tokio::sync::Notify;
 
 /// Type alias for our concrete orchestrator (generic params: S, A, C).
 type BirdOrchestrator =
     MLSOrchestrator<SqliteStorage, BirdApiClient, FileCredentialStore, MLSContext>;
-
-/// Cooldown period after a rejoin before allowing another rejoin for the same conversation.
-/// This prevents infinite rejoin loops when the sender hasn't caught up yet.
-const REJOIN_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(60);
-
-/// Number of past epochs OpenMLS retains keys for (matches GroupConfig::default().max_past_epochs).
-/// Messages within this window can still be decrypted even if the sender is behind.
-const MAX_PAST_EPOCHS: u64 = 5;
 
 /// The BIRD bot daemon.
 pub struct BirdBot {
@@ -38,8 +26,6 @@ pub struct BirdBot {
     orchestrator: Arc<BirdOrchestrator>,
     llm: Arc<BridgeClient>,
     config: BirdConfig,
-    /// Tracks when we last rejoined each conversation to prevent rejoin storms.
-    recent_rejoins: Arc<Mutex<HashMap<String, Instant>>>,
 }
 
 impl BirdBot {
@@ -56,7 +42,6 @@ impl BirdBot {
             orchestrator,
             llm: Arc::new(llm),
             config,
-            recent_rejoins: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -73,22 +58,19 @@ impl BirdBot {
             tracing::warn!("Initial sync failed (non-fatal): {}", e);
         }
 
-        // Log epoch gaps for observability. We do NOT proactively rejoin here —
-        // External Commits advance the group epoch, pushing the bot ahead of other
-        // participants who haven't processed the commit yet. Instead, we rely on the
-        // reactive rejoin in handle_message which only fires when decryption actually fails.
+        // Log gaps before the subscription reconciles the authenticated inventory.
         self.log_epoch_gaps().await;
 
         // Create shutdown signal
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
 
         // Start WebSocket subscription
-        let ws = MlsWebSocket::new(self.api_client.clone());
+        let ws = MlsWebSocket::new(self.orchestrator.clone());
         let ws_reconnect = ws.reconnect_handle();
         let mut events = ws.subscribe(shutdown_rx);
 
-        // Periodic sync timer (every 30 seconds)
-        let mut sync_interval = tokio::time::interval(std::time::Duration::from_secs(30));
+        // The inventory service retains up to eight independent snapshots per 15 minutes.
+        let mut sync_interval = tokio::time::interval(std::time::Duration::from_secs(125));
         sync_interval.tick().await; // Skip the first immediate tick
 
         tracing::info!("Bot event loop running. Waiting for messages...");
@@ -96,94 +78,13 @@ impl BirdBot {
         loop {
             tokio::select! {
                 // WebSocket events
-                Some(event) = events.recv() => {
-                    match event {
-                        MlsEvent::Message {
-                            id,
-                            conversation_id,
-                            ciphertext,
-                            epoch,
-                            created_at,
-                            ..
-                        } => {
-                            // Spawn message handling as a background task so the
-                            // event loop stays responsive during LLM calls (up to 300s).
-                            let did = self.did.clone();
-                            let api_client = Arc::clone(&self.api_client);
-                            let orchestrator = Arc::clone(&self.orchestrator);
-                            let llm = Arc::clone(&self.llm);
-                            let recent_rejoins = Arc::clone(&self.recent_rejoins);
-                            tokio::spawn(async move {
-                                handle_message_bg(
-                                    &did,
-                                    &api_client,
-                                    &orchestrator,
-                                    &llm,
-                                    &recent_rejoins,
-                                    &id,
-                                    &conversation_id,
-                                    ciphertext,
-                                    epoch,
-                                    &created_at,
-                                )
-                                .await;
-                            });
-                        }
-                        MlsEvent::GroupReset {
-                            conversation_id,
-                            new_group_id,
-                            reset_generation,
-                        } => {
-                            tracing::info!(
-                                convo = %conversation_id,
-                                new_group_id = %new_group_id,
-                                reset_generation,
-                                "Group reset event received — adopting RESET_PENDING"
-                            );
-                            self.recent_rejoins.lock().await.remove(&conversation_id);
-                            match hex::decode(&new_group_id) {
-                                Ok(new_group_id_bytes) => {
-                                    // Spec §8.5 Phase 1: persist-only path. The
-                                    // 30s sync loop drives `join_or_rejoin` (now
-                                    // including first-responder bootstrap) — never
-                                    // run External Commits inline from event
-                                    // handlers (April 2026 epoch-inflation class).
-                                    if let Err(e) = self
-                                        .orchestrator
-                                        .record_group_reset(
-                                            &conversation_id,
-                                            new_group_id_bytes,
-                                            reset_generation,
-                                        )
-                                        .await
-                                    {
-                                        tracing::error!(
-                                            convo = %conversation_id,
-                                            error = %e,
-                                            "Failed to adopt group reset"
-                                        );
-                                    }
-                                }
-                                Err(e) => {
-                                    tracing::error!(
-                                        convo = %conversation_id,
-                                        new_group_id = %new_group_id,
-                                        error = %e,
-                                        "Ignoring malformed group reset newGroupId"
-                                    );
-                                }
-                            }
-                        }
-                        MlsEvent::Connected => {
-                            tracing::info!("WebSocket connected");
-                        }
-                        MlsEvent::Disconnected => {
-                            tracing::warn!("WebSocket disconnected, will reconnect");
-                        }
-                        MlsEvent::Info { info, .. } => {
-                            tracing::debug!("Info event: {}", info);
-                        }
-                    }
+                Some(message) = events.recv() => {
+                    let api_client = Arc::clone(&self.api_client);
+                    let orchestrator = Arc::clone(&self.orchestrator);
+                    let bridge = Arc::clone(&self.llm);
+                    tokio::spawn(async move {
+                        handle_message_bg(&api_client, &orchestrator, &bridge, message).await;
+                    });
                 }
 
                 // Periodic sync
@@ -339,108 +240,12 @@ impl BirdBot {
 // ── Background message handler (spawned per-message, never blocks event loop) ──
 
 async fn handle_message_bg(
-    _did: &str,
     api_client: &Arc<BirdApiClient>,
     orchestrator: &Arc<BirdOrchestrator>,
     llm: &Arc<BridgeClient>,
-    recent_rejoins: &Arc<Mutex<HashMap<String, Instant>>>,
-    id: &str,
-    conversation_id: &str,
-    ciphertext: Vec<u8>,
-    msg_epoch: u64,
-    created_at: &str,
+    decrypted: Message,
 ) {
-    let local_epoch = orchestrator
-        .group_states()
-        .lock()
-        .await
-        .get(conversation_id)
-        .map(|gs| gs.epoch)
-        .unwrap_or(0);
-
-    tracing::info!(
-        id = %id,
-        convo = %conversation_id,
-        ct_len = ciphertext.len(),
-        msg_epoch,
-        local_epoch,
-        "Received encrypted message"
-    );
-
-    if msg_epoch > 0 && local_epoch > MAX_PAST_EPOCHS && msg_epoch < local_epoch - MAX_PAST_EPOCHS {
-        tracing::warn!(
-            convo = %conversation_id,
-            msg_epoch,
-            local_epoch,
-            epoch_gap = local_epoch - msg_epoch,
-            "Dropping message from epoch beyond retention window (sender needs to sync)"
-        );
-        return;
-    }
-
-    let timestamp = created_at.parse().unwrap_or_else(|_| Utc::now());
-    let envelope = IncomingEnvelope {
-        canonical_entry_json: None,
-        conversation_id: conversation_id.to_string(),
-        sender_did: String::new(),
-        ciphertext,
-        timestamp,
-        server_message_id: Some(id.to_string()),
-        server_epoch: Some(msg_epoch),
-        server_sequence: None,
-    };
-
-    let decrypted = match orchestrator.process_incoming(&envelope).await {
-        Ok(Some(msg)) => msg,
-        Ok(None) => {
-            tracing::debug!("Message deduplicated or own echo");
-            return;
-        }
-        Err(e) => {
-            // Per spec: DO NOT perform External Commit in send/receive path.
-            // Flag for deferred recovery instead — the periodic sync loop
-            // handles the actual External Commit.
-            let within_cooldown = {
-                let rejoins = recent_rejoins.lock().await;
-                match rejoins.get(conversation_id) {
-                    Some(last) => last.elapsed() < REJOIN_COOLDOWN,
-                    None => false,
-                }
-            };
-
-            if msg_epoch >= local_epoch && !within_cooldown {
-                tracing::warn!(
-                    convo = %conversation_id,
-                    msg_epoch,
-                    local_epoch,
-                    "Decrypt failed (we may be behind), flagging NEEDS_REJOIN for deferred recovery: {}", e
-                );
-                if let Err(mark_err) = orchestrator
-                    .storage()
-                    .mark_needs_rejoin(conversation_id)
-                    .await
-                {
-                    tracing::error!(
-                        convo = %conversation_id,
-                        "Failed to mark NEEDS_REJOIN: {}", mark_err
-                    );
-                }
-                recent_rejoins
-                    .lock()
-                    .await
-                    .insert(conversation_id.to_string(), Instant::now());
-            } else {
-                tracing::debug!(
-                    convo = %conversation_id,
-                    msg_epoch,
-                    local_epoch,
-                    "Decrypt failed, skipping rejoin flag (sender behind or cooldown active): {}", e
-                );
-            }
-            return;
-        }
-    };
-
+    let conversation_id = decrypted.conversation_id.as_str();
     if decrypted.is_own {
         tracing::debug!("Skipping own message");
         return;
@@ -453,7 +258,7 @@ async fn handle_message_bg(
 
     tracing::info!(
         sender = %decrypted.sender_did,
-        text = %decrypted.text,
+        message_id = %decrypted.id,
         has_image = decrypted.image_embed().is_some(),
         "Decrypted message"
     );

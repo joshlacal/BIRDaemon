@@ -25,6 +25,9 @@ pub struct BirdSecrets {
 
 /// Get the Application Support directory for BIRDaemon.
 pub fn data_dir() -> PathBuf {
+    if let Some(path) = std::env::var_os("BIRD_DATA_DIR") {
+        return PathBuf::from(path);
+    }
     let home = dirs::home_dir().expect("could not find home directory");
     home.join("Library/Application Support/BirdDaemon")
 }

@@ -41,6 +41,51 @@ impl SqliteStorage {
         Ok(storage)
     }
 
+    /// Historical Welcome imports stored the native group before recording lifecycle coordinates.
+    pub(crate) fn joined_groups_missing_coordinates(
+        &self,
+    ) -> anyhow::Result<Vec<(String, String, u64)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT conversation_id, group_id, epoch FROM conversations
+            WHERE user_did=?1 AND state IN ('Initializing','Active') AND join_method='Welcome' AND needs_rejoin=0
+              AND reset_pending=0 AND reset_generation IS NULL AND reset_new_group_id IS NULL
+              AND reset_generation_high_water IS NULL AND reset_notified_at_ms IS NULL
+              AND quarantine_reason_tag IS NULL AND quarantine_since_ms IS NULL
+              AND lifecycle_generation IS NULL AND lifecycle_state_version IS NULL",
+        )?;
+        let rows = stmt.query_map([&self.owner_did], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(crate) fn initialize_joined_coordinates(
+        &self,
+        id: &str,
+        group: &str,
+        epoch: u64,
+        generation: i64,
+        version: i64,
+    ) -> anyhow::Result<bool> {
+        anyhow::ensure!(
+            generation >= 0 && version >= 0,
+            "invalid conversation coordinates"
+        );
+        let changed = self.conn.lock().unwrap().execute(
+            "UPDATE conversations
+            SET lifecycle_generation=?5, lifecycle_state_version=?6
+            WHERE user_did=?1 AND conversation_id=?2 AND group_id=?3 AND epoch=?4
+              AND state IN ('Initializing','Active') AND join_method='Welcome' AND needs_rejoin=0
+              AND reset_pending=0 AND reset_generation IS NULL AND reset_new_group_id IS NULL
+              AND reset_generation_high_water IS NULL AND reset_notified_at_ms IS NULL
+              AND quarantine_reason_tag IS NULL AND quarantine_since_ms IS NULL
+              AND lifecycle_generation IS NULL AND lifecycle_state_version IS NULL",
+            rusqlite::params![self.owner_did, id, group, epoch, generation, version],
+        )?;
+        Ok(changed == 1)
+    }
+
     fn create_tables(&self) -> anyhow::Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute_batch(
@@ -2486,6 +2531,61 @@ mod tests {
         let storage =
             SqliteStorage::new(path.clone(), "did:plc:storage-test-owner").expect("open storage");
         (path, storage)
+    }
+
+    #[test]
+    fn missing_welcome_coordinates_recover_after_restart_without_replacing_fences() {
+        let (path, store) = new_temp_storage();
+        store.conn.lock().unwrap().execute("INSERT INTO conversations(user_did,conversation_id,group_id,state,epoch,join_method) VALUES(?1,'room','abcd','Active',2,'Welcome')",[&store.owner_did]).unwrap();
+        let owner = store.owner_did.clone();
+        drop(store);
+        let store = SqliteStorage::new(path, owner).unwrap();
+        assert_eq!(
+            store.joined_groups_missing_coordinates().unwrap(),
+            vec![("room".into(), "abcd".into(), 2)]
+        );
+        assert!(!store
+            .initialize_joined_coordinates("room", "abcd", 1, 4, 9)
+            .unwrap());
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute("UPDATE conversations SET reset_generation_high_water=1", [])
+            .unwrap();
+        assert!(store
+            .joined_groups_missing_coordinates()
+            .unwrap()
+            .is_empty());
+        assert!(!store
+            .initialize_joined_coordinates("room", "abcd", 2, 4, 9)
+            .unwrap());
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE conversations SET reset_generation_high_water=NULL",
+                [],
+            )
+            .unwrap();
+        assert!(store
+            .initialize_joined_coordinates("room", "abcd", 2, 4, 9)
+            .unwrap());
+        assert!(!store
+            .initialize_joined_coordinates("room", "abcd", 2, 3, 6)
+            .unwrap());
+        let (generation, version): (i64, i64) = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT lifecycle_generation,lifecycle_state_version FROM conversations",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((generation, version), (4, 9));
     }
 
     #[tokio::test]
