@@ -5,6 +5,7 @@ mod config;
 mod credentials;
 mod keychain;
 
+mod replies;
 mod storage;
 mod tls;
 mod websocket;
@@ -205,15 +206,39 @@ async fn main() -> anyhow::Result<()> {
     .await
     {
         Ok(()) => {
+            let device = credentials
+                .get_admitted_device_tuple(&did)?
+                .ok_or_else(|| anyhow::anyhow!("admitted device missing"))?;
+            orchestrator
+                .storage()
+                .initialize_reply_tracking(&device.device_uuid, device.auth_generation)?;
+            use catbird_mls::orchestrator::MlsCryptoContext as _;
+            for room in orchestrator.storage().unseeded_reply_rooms()? {
+                if let Some(raw) = orchestrator
+                    .mls_context()
+                    .read_request_value("entryCursor", &room)?
+                {
+                    let prior = serde_json::from_slice::<u64>(&raw)?;
+                    orchestrator
+                        .storage()
+                        .reply_cursor(&room, Some(prior), prior)?;
+                }
+            }
             initialize_joined_coordinates(&orchestrator, &credentials, &did).await?;
             if let Some(conversation_id) = invitation {
-                orchestrator.accept_conversation(conversation_id).await?;
+                let accepted = replies::EXPLICIT_ACCEPT
+                    .scope(
+                        (orchestrator.storage().clone(), conversation_id.to_owned()),
+                        orchestrator.accept_conversation(conversation_id),
+                    )
+                    .await?;
+                let recovery = accepted["recovery"]["recoveryRequestId"].as_str();
                 tracing::info!(conversation_id, "Invitation accepted");
                 let mut joined = false;
                 for delay in [0, 4, 12, 30] {
                     tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
                     match api_client
-                        .pending_welcome_for_invitation(conversation_id)
+                        .pending_welcome_for_invitation(conversation_id, recovery)
                         .await
                     {
                         Ok(welcome) => {
@@ -222,6 +247,9 @@ async fn main() -> anyhow::Result<()> {
                                 .await?;
                             initialize_joined_coordinates(&orchestrator, &credentials, &did)
                                 .await?;
+                            if let Some(id) = recovery {
+                                orchestrator.storage().finish_welcome(conversation_id, id)?;
+                            }
                             joined = true;
                             tracing::info!(conversation_id, "Joined invited group");
                             break;

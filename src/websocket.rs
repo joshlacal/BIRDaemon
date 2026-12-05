@@ -4,10 +4,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use catbird_mls::orchestrator::{subscription::SubscriptionDispatchOutcome, Message};
+use catbird_mls::orchestrator::subscription::SubscriptionDispatchOutcome;
 use futures_util::{SinkExt, StreamExt};
 use petrel_core::{decode_subscription_frame, DecodedSubscriptionFrame};
-use tokio::sync::{mpsc, watch, Notify};
+use tokio::sync::{mpsc, watch, Mutex, Notify};
 use tokio_tungstenite::{connect_async, tungstenite::Message as Frame};
 use url::Url;
 
@@ -39,12 +39,16 @@ fn encode_subscription_bytes(value: &mut petrel_core::Value) {
 pub struct MlsWebSocket {
     orchestrator: Arc<BirdOrchestrator>,
     reconnect: Arc<Notify>,
+    did: String,
+    sync: Arc<Mutex<()>>,
 }
 
 impl MlsWebSocket {
-    pub fn new(orchestrator: Arc<BirdOrchestrator>) -> Self {
+    pub fn new(orchestrator: Arc<BirdOrchestrator>, did: String, sync: Arc<Mutex<()>>) -> Self {
         Self {
             orchestrator,
+            did,
+            sync,
             reconnect: Arc::new(Notify::new()),
         }
     }
@@ -53,8 +57,8 @@ impl MlsWebSocket {
         self.reconnect.clone()
     }
 
-    pub fn subscribe(self, mut shutdown: watch::Receiver<bool>) -> mpsc::Receiver<Message> {
-        let (tx, rx) = mpsc::channel(100);
+    pub fn subscribe(self, mut shutdown: watch::Receiver<bool>) -> mpsc::Receiver<()> {
+        let (tx, rx) = mpsc::channel(1);
         tokio::spawn(async move {
             let mut backoff = Duration::from_secs(1);
             loop {
@@ -77,7 +81,9 @@ impl MlsWebSocket {
         rx
     }
 
-    async fn stream(&self, tx: &mpsc::Sender<Message>) -> Result<()> {
+    async fn stream(&self, tx: &mpsc::Sender<()>) -> Result<()> {
+        let guard = self.sync.lock().await;
+        crate::replies::resume_accepted_welcomes(&self.orchestrator, &self.did).await?;
         let ticket = self.orchestrator.prepare_subscription().await?;
         self.orchestrator
             .initialize_subscription_cursor(&ticket)
@@ -88,6 +94,9 @@ impl MlsWebSocket {
         let (mut socket, _) = connect_async(endpoint.as_str())
             .await
             .map_err(|_| anyhow::anyhow!("WebSocket upgrade failed"))?;
+        crate::replies::catch_up(&self.orchestrator, &self.did).await?;
+        drop(guard);
+        let _ = tx.try_send(());
         tracing::info!("WebSocket connected");
         loop {
             let frame = tokio::select! {
@@ -106,13 +115,12 @@ impl MlsWebSocket {
                     let mut value = petrel_core::ToValue::to_value(&typed)?;
                     encode_subscription_bytes(&mut value);
                     let event = serde_json::to_string(&value)?;
-                    if let SubscriptionDispatchOutcome::MessageAvailable { messages, .. } =
-                        self.orchestrator.apply_subscription_frame(&event).await?
-                    {
-                        for message in messages {
-                            tx.send(message).await.context("Reply queue closed")?;
-                        }
+                    let _guard = self.sync.lock().await;
+                    let outcome = self.orchestrator.apply_subscription_frame(&event).await?;
+                    if matches!(&outcome, SubscriptionDispatchOutcome::OtherEvent { .. }) {
+                        crate::replies::catch_up(&self.orchestrator, &self.did).await?;
                     }
+                    let _ = tx.try_send(());
                 }
                 Frame::Ping(data) => socket.send(Frame::Pong(data)).await?,
                 Frame::Close(_) => return Ok(()),

@@ -13,7 +13,7 @@ use crate::credentials::FileCredentialStore;
 use crate::storage::SqliteStorage;
 use crate::websocket::MlsWebSocket;
 use crate::xrpc_client::BirdApiClient;
-use tokio::sync::Notify;
+use tokio::sync::{Mutex, Notify};
 
 /// Type alias for our concrete orchestrator (generic params: S, A, C).
 type BirdOrchestrator =
@@ -26,6 +26,7 @@ pub struct BirdBot {
     orchestrator: Arc<BirdOrchestrator>,
     llm: Arc<BridgeClient>,
     config: BirdConfig,
+    sync: Arc<Mutex<()>>,
 }
 
 impl BirdBot {
@@ -42,6 +43,7 @@ impl BirdBot {
             orchestrator,
             llm: Arc::new(llm),
             config,
+            sync: Default::default(),
         }
     }
 
@@ -65,7 +67,11 @@ impl BirdBot {
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
 
         // Start WebSocket subscription
-        let ws = MlsWebSocket::new(self.orchestrator.clone());
+        let ws = MlsWebSocket::new(
+            self.orchestrator.clone(),
+            self.did.clone(),
+            self.sync.clone(),
+        );
         let ws_reconnect = ws.reconnect_handle();
         let mut events = ws.subscribe(shutdown_rx);
 
@@ -73,36 +79,96 @@ impl BirdBot {
         let mut sync_interval = tokio::time::interval(std::time::Duration::from_secs(125));
         sync_interval.tick().await; // Skip the first immediate tick
 
+        let mut retries = tokio::time::interval(std::time::Duration::from_secs(10));
+        retries.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let dispatch = async {
+            loop {
+                tokio::select! {
+                    event=events.recv()=>if event.is_none(){return Ok::<(),anyhow::Error>(())},
+                    _=retries.tick()=>{}
+                }
+                self.process_replies().await?;
+            }
+        };
+        tokio::pin!(dispatch);
         tracing::info!("Bot event loop running. Waiting for messages...");
-
         loop {
             tokio::select! {
-                // WebSocket events
-                Some(message) = events.recv() => {
-                    let api_client = Arc::clone(&self.api_client);
-                    let orchestrator = Arc::clone(&self.orchestrator);
-                    let bridge = Arc::clone(&self.llm);
-                    tokio::spawn(async move {
-                        handle_message_bg(&api_client, &orchestrator, &bridge, message).await;
-                    });
-                }
-
-                // Periodic sync
-                _ = sync_interval.tick() => {
-                    self.sync_and_reconnect_if_needed(&ws_reconnect).await;
-                }
-
-                // Ctrl+C shutdown
-                _ = tokio::signal::ctrl_c() => {
-                    tracing::info!("Shutdown signal received");
-                    let _ = shutdown_tx.send(true);
+                result=&mut dispatch=>return result,
+                _=sync_interval.tick()=>self.sync_and_reconnect_if_needed(&ws_reconnect).await,
+                _=tokio::signal::ctrl_c()=>{
+                    let _=shutdown_tx.send(true);
                     self.orchestrator.shutdown().await;
                     break;
                 }
             }
         }
-
         tracing::info!("BIRD bot shut down");
+        Ok(())
+    }
+
+    async fn process_replies(&self) -> anyhow::Result<()> {
+        for job in self.orchestrator.storage().ready_replies()? {
+            let id = job.message.id.clone();
+            let room = job.message.conversation_id.clone();
+            let result = async {
+                let state = self.api_client.current_conversation_state(&room).await?;
+                let coords = &state.coordinates;
+                anyhow::ensure!(
+                    coords.conversation_id.as_str() == room
+                        && coords.lifecycle.as_str() == "active"
+                        && hex::encode(&coords.group_id.0) == job.group
+                        && coords.generation == job.generation
+                        && state
+                            .participants
+                            .iter()
+                            .any(|p| p.user_did.as_str() == self.did
+                                && p.status.as_str() == "active")
+                        && state.leaves.iter().any(|l| l.user_did.as_str() == self.did
+                            && l.device_id.as_str() == job.device
+                            && l.device_status.as_str() == "active"),
+                    "pending reply no longer matches active membership"
+                );
+                if let Some(prepared) = job.prepared {
+                    let _guard = self.sync.lock().await;
+                    crate::replies::REPLY
+                        .scope(
+                            (
+                                self.orchestrator.storage().clone(),
+                                id.clone(),
+                                room.clone(),
+                            ),
+                            crate::replies::replay(&self.orchestrator, &room, prepared),
+                        )
+                        .await?;
+                } else {
+                    let response = if let Some(text) = job.response {
+                        text
+                    } else {
+                        let text = generate_reply(&self.api_client, &self.llm, job.message).await?;
+                        self.orchestrator.storage().record_response(&id, &text)?;
+                        text
+                    };
+                    if !response.is_empty() {
+                        crate::replies::REPLY
+                            .scope(
+                                (
+                                    self.orchestrator.storage().clone(),
+                                    id.clone(),
+                                    room.clone(),
+                                ),
+                                self.orchestrator.send_message(&room, &response),
+                            )
+                            .await?;
+                    }
+                }
+                self.orchestrator.storage().finish_reply(&id)
+            }
+            .await;
+            if let Err(error) = result {
+                tracing::warn!(conversation_id=%room,%error,"Reply remains pending");
+            }
+        }
         Ok(())
     }
 
@@ -168,6 +234,12 @@ impl BirdBot {
 
     /// Run periodic sync and trigger WebSocket reconnect if new conversations are discovered.
     async fn sync_and_reconnect_if_needed(&self, ws_reconnect: &Arc<Notify>) {
+        let _guard = self.sync.lock().await;
+        if let Err(error) =
+            crate::replies::resume_accepted_welcomes(&self.orchestrator, &self.did).await
+        {
+            tracing::warn!(%error,"Accepted Welcome deferred");
+        }
         let count_before = self.orchestrator.conversations().lock().await.len();
 
         if let Err(e) = self.orchestrator.sync_with_server(false).await {
@@ -175,6 +247,9 @@ impl BirdBot {
             return;
         }
 
+        if let Err(error) = crate::replies::catch_up(&self.orchestrator, &self.did).await {
+            tracing::warn!(%error,"Reply catch-up deferred");
+        }
         let count_after = self.orchestrator.conversations().lock().await.len();
 
         if count_after > count_before {
@@ -239,23 +314,12 @@ impl BirdBot {
 
 // ── Background message handler (spawned per-message, never blocks event loop) ──
 
-async fn handle_message_bg(
+async fn generate_reply(
     api_client: &Arc<BirdApiClient>,
-    orchestrator: &Arc<BirdOrchestrator>,
     llm: &Arc<BridgeClient>,
     decrypted: Message,
-) {
+) -> anyhow::Result<String> {
     let conversation_id = decrypted.conversation_id.as_str();
-    if decrypted.is_own {
-        tracing::debug!("Skipping own message");
-        return;
-    }
-
-    if !decrypted.has_displayable_body() {
-        tracing::debug!("Skipping non-displayable message (likely control)");
-        return;
-    }
-
     tracing::info!(
         sender = %decrypted.sender_did,
         message_id = %decrypted.id,
@@ -346,7 +410,7 @@ async fn handle_message_bg(
             let _ = api_client
                 .send_typing_indicator(conversation_id, false)
                 .await;
-            return;
+            return Err(e.into());
         }
     };
 
@@ -356,7 +420,7 @@ async fn handle_message_bg(
         let _ = api_client
             .send_typing_indicator(conversation_id, false)
             .await;
-        return;
+        return Ok(response);
     }
 
     tracing::info!(
@@ -371,12 +435,5 @@ async fn handle_message_bg(
         .send_typing_indicator(conversation_id, false)
         .await;
 
-    match orchestrator.send_message(conversation_id, &response).await {
-        Ok(_msg) => {
-            tracing::info!("Response sent successfully to {}", conversation_id);
-        }
-        Err(e) => {
-            tracing::error!("Failed to send response: {}", e);
-        }
-    }
+    Ok(response)
 }
