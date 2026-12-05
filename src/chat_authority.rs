@@ -38,6 +38,8 @@ pub(crate) enum AuthorityError {
     CodeReplay,
     #[error("clean-chat authorization code expired")]
     CodeExpired,
+    #[error("Nest requires a fresh account session")]
+    SessionExpired,
     #[error("clean-chat session is empty")]
     EmptySession,
     #[error("clean-chat session DID does not match the authenticated account")]
@@ -281,7 +283,8 @@ pub(crate) enum InvalidationReason {
 #[derive(Clone, Default)]
 pub(crate) struct AuthorityState {
     current: Arc<RwLock<Option<AuthoritySnapshot>>>,
-    invalidation_hook: Option<Arc<dyn Fn() -> Result<(), AuthorityError> + Send + Sync>>,
+    invalidation_hook:
+        Option<Arc<dyn Fn(InvalidationReason) -> Result<(), AuthorityError> + Send + Sync>>,
 }
 
 impl AuthorityState {
@@ -290,7 +293,7 @@ impl AuthorityState {
     }
 
     pub(crate) fn with_invalidation_hook(
-        hook: Arc<dyn Fn() -> Result<(), AuthorityError> + Send + Sync>,
+        hook: Arc<dyn Fn(InvalidationReason) -> Result<(), AuthorityError> + Send + Sync>,
     ) -> Self {
         Self {
             current: Arc::new(RwLock::new(None)),
@@ -309,9 +312,10 @@ impl AuthorityState {
             .clone()
     }
 
-    pub(crate) fn invalidate(&self, _reason: InvalidationReason) -> Result<(), AuthorityError> {
-        *self.current.write().expect("authority state poisoned") = None;
-        self.persist_invalidation()
+    pub(crate) fn invalidate(&self, reason: InvalidationReason) -> Result<(), AuthorityError> {
+        let mut current = self.current.write().expect("authority state poisoned");
+        *current = None;
+        self.persist_invalidation(reason)
     }
 
     pub(crate) fn invalidate_if_matches(
@@ -322,8 +326,7 @@ impl AuthorityState {
         let mut current = self.current.write().expect("authority state poisoned");
         if current.as_ref() == Some(expected) {
             *current = None;
-            drop(current);
-            self.persist_invalidation()?;
+            self.persist_invalidation(reason)?;
             tracing::warn!(reason = ?reason, "Invalidated clean-chat authority");
             Ok(true)
         } else {
@@ -331,9 +334,9 @@ impl AuthorityState {
         }
     }
 
-    fn persist_invalidation(&self) -> Result<(), AuthorityError> {
+    fn persist_invalidation(&self, reason: InvalidationReason) -> Result<(), AuthorityError> {
         if let Some(hook) = &self.invalidation_hook {
-            hook()?;
+            hook(reason)?;
         }
         Ok(())
     }
@@ -826,7 +829,19 @@ impl NestClient {
             .await
             .map_err(|_| AuthorityError::Transport)?;
         if !response.status().is_success() {
-            return Err(AuthorityError::Remote);
+            let rejected = lossless_http_response(response).await?;
+            return Err(
+                if rejected.status == 401
+                    && matches!(
+                        rejected.error_code().as_deref(),
+                        Some("InvalidToken" | "ExpiredToken")
+                    )
+                {
+                    AuthorityError::SessionExpired
+                } else {
+                    AuthorityError::Remote
+                },
+            );
         }
         let value: serde_json::Value = response
             .json()
@@ -956,6 +971,26 @@ impl NestClient {
     }
 }
 
+impl CleanChatHttpResponse {
+    pub(crate) fn error_code(&self) -> Option<String> {
+        if !self
+            .content_type
+            .as_deref()?
+            .split(';')
+            .next()?
+            .trim()
+            .eq_ignore_ascii_case("application/json")
+        {
+            return None;
+        }
+        serde_json::from_slice::<serde_json::Value>(&self.body)
+            .ok()?
+            .get("error")?
+            .as_str()
+            .map(str::to_owned)
+    }
+}
+
 async fn clean_chat_http_response(
     response: reqwest::Response,
     _snapshot: &AuthoritySnapshot,
@@ -1045,6 +1080,59 @@ mod tests {
             1,
         )
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn only_explicit_nest_session_expiry_requests_a_new_login() {
+        for (status, error, content_type, expected) in [
+            (
+                401,
+                "ExpiredToken",
+                "application/json",
+                AuthorityError::SessionExpired,
+            ),
+            (
+                401,
+                "InvalidToken",
+                "application/json; charset=utf-8",
+                AuthorityError::SessionExpired,
+            ),
+            (
+                401,
+                "Unauthorized",
+                "application/json",
+                AuthorityError::Remote,
+            ),
+            (401, "ExpiredToken", "text/plain", AuthorityError::Remote),
+            (
+                429,
+                "RateLimited",
+                "application/json",
+                AuthorityError::Remote,
+            ),
+            (
+                503,
+                "TemporarilyUnavailable",
+                "application/json",
+                AuthorityError::Remote,
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let nest =
+                NestClient::new(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+            let task = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let prefix = b"GET /auth/session ";
+                let mut buf = [0_u8; b"GET /auth/session ".len()];
+                socket.read_exact(&mut buf).await.unwrap();
+                assert_eq!(buf.as_slice(), prefix);
+                let body = serde_json::json!({"error":error}).to_string();
+                let response=format!("HTTP/1.1 {status} Rejected\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len());
+                socket.write_all(response.as_bytes()).await.unwrap();
+            });
+            assert_eq!(nest.session_info("fixture").await.unwrap_err(), expected);
+            task.await.unwrap();
+        }
     }
 
     #[test]
@@ -1427,7 +1515,7 @@ mod tests {
     fn invalidation_clears_persistence_hook_before_restart_admission() {
         let persisted = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let persisted_for_hook = persisted.clone();
-        let state = AuthorityState::with_invalidation_hook(Arc::new(move || {
+        let state = AuthorityState::with_invalidation_hook(Arc::new(move |_| {
             persisted_for_hook.store(false, std::sync::atomic::Ordering::SeqCst);
             Ok(())
         }));

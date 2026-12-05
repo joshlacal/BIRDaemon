@@ -664,7 +664,7 @@ async fn ordinary_http_failures_are_preserved_without_invalidating_authority() {
         let invalidated = Arc::new(AtomicBool::new(false));
         let invalidated_for_hook = invalidated.clone();
         let authority_state = Arc::new(AuthorityState::with_invalidation_hook(Arc::new(
-            move || {
+            move |_| {
                 invalidated_for_hook.store(true, Ordering::SeqCst);
                 Ok(())
             },
@@ -726,7 +726,7 @@ async fn proven_account_session_expiry_invalidates_but_preserves_response() {
     let invalidated = Arc::new(AtomicBool::new(false));
     let inv_clone = invalidated.clone();
     let authority_state = Arc::new(AuthorityState::with_invalidation_hook(Arc::new(
-        move || {
+        move |_| {
             inv_clone.store(true, Ordering::SeqCst);
             Ok(())
         },

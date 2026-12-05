@@ -217,22 +217,7 @@ impl BirdApiClient {
         call: &CallAuthority,
         response: &CleanChatHttpResponse,
     ) {
-        let is_typed_xrpc_response = response
-            .content_type
-            .as_deref()
-            .and_then(|content_type| content_type.split(';').next())
-            .is_some_and(|media_type| media_type.trim().eq_ignore_ascii_case("application/json"));
-        if !is_typed_xrpc_response {
-            return;
-        }
-        let error_code = serde_json::from_slice::<serde_json::Value>(&response.body)
-            .ok()
-            .and_then(|value| {
-                value
-                    .get("error")
-                    .and_then(serde_json::Value::as_str)
-                    .map(ToOwned::to_owned)
-            });
+        let error_code = response.error_code();
         let reason = match (response.status, error_code.as_deref()) {
             (401, Some("AccountSessionExpired")) => Some(InvalidationReason::LoggedOut),
             (401, Some("DeviceBindingMismatch")) => Some(InvalidationReason::DeviceBindingChanged),
