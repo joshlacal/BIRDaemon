@@ -1,95 +1,55 @@
-# AGENTS.md
+# BIRDaemon maintainer guide
 
-Agent instructions for this repository (`CLAUDE.md` imports this file).
+BIRDaemon runs an encrypted chat bot as the Rust binary `bird-daemon`. It signs in to the account’s personal data server (PDS) through Petrel and enrolls a device through the Nest gateway. It forwards incoming message text to the local `mls-chat-channel` bridge for a reply.
 
-## Overview
+## Build and check
 
-**BIRDaemon** (`bird-daemon`) is a Bluesky DM chatbot daemon written in Rust. It logs into a Bluesky account, joins MLS-encrypted chat conversations (the same `blue.catbird.chat` stack used by Catbird iOS and catmos), decrypts incoming messages, forwards them to an LLM/agent backend, and sends the encrypted reply back into the conversation.
+From the repository root, place the five sibling repositories at the revisions in [the provenance manifest](scripts/canonical-sibling-provenance.env). The checker resolves the locked Cargo graph and checks the sibling trees. Cargo applies the CMake 4 compatibility setting for `audiopus_sys` from [.cargo/config.toml](.cargo/config.toml).
 
-It is **not** a workspace — it's a single binary crate that uses the sibling `catbird-mls`, `Petrel` and `PetrelCatbird` repositories.
-
-## Build & Run
-
-```bash
-cd BIRDaemon
-cargo build            # debug
-cargo build --release  # release binary -> target/release/bird-daemon
-cargo check
-cargo fmt && cargo clippy --all-targets
-
-# Run (reads config from ~/Library/Application Support/BirdDaemon/, see below)
-RUST_LOG=info cargo run
+```sh
+scripts/check-canonical-sibling-provenance.sh
+cargo build --release --locked
+cargo test --locked
+cargo fmt --check
+cargo clippy --locked --all-targets
 ```
 
-Sibling revisions and source trees are recorded in `scripts/canonical-sibling-provenance.env`. Run `scripts/check-canonical-sibling-provenance.sh` before validating a new checkout.
+Use the workspace’s Cargo slot for builds and tests on the shared development machine. Use the imperative commit prefix `BIRDaemon:`.
 
-See [README.md](README.md) for a top-level overview; there is no deploy script or systemd unit in the repo. Runtime data lives under `~/Library/Application Support/BirdDaemon/`.
+## Configure a profile
 
-## Environment Variables
+The default data directory is `~/Library/Application Support/BirdDaemon`. Set `BIRD_DATA_DIR` in the process environment before launch to choose another directory. Create both files below in that directory.
 
-Three true env vars; everything else is in `config.json` (see below).
-
-| Var | Where | Purpose |
-|-----|-------|---------|
-| `BIRD_APP_PASSWORD` | `~/Library/Application Support/BirdDaemon/.env` (loaded via `dotenvy`) | Bluesky **app password**. Required. Also used as the SQLCipher encryption key for the MLS DB. |
-| `BIRD_NEST_BASE_URL` | process env | Base URL of the `nest` gateway used for clean-chat authority enrollment and Nest-proxied chat requests. Required for the chat loop: when unset the daemon logs `Clean-chat authority disabled` and exits after MLS init. |
-| `RUST_LOG` | process env | `tracing` `EnvFilter`; defaults to `info` if unset. |
-
-There is no `.env.example`. The `.env` file must contain `BIRD_APP_PASSWORD=...`.
-
-## Configuration (`config.json`)
-
-Loaded from `~/Library/Application Support/BirdDaemon/config.json` (`src/config.rs`, `BirdConfig`). **All fields are required** — they are non-`Option` with no `#[serde(default)]`, so a missing key makes `load_config()` fail at startup. Keys are camelCase:
+- In `.env`, set `BIRD_APP_PASSWORD` to the bot account’s app password. The loader requires the file.
+- In `config.json`, provide every field shown below. Replace the example handle with your bot’s handle. The current bridge path uses its own agent configuration. The model, prompt and reply-policy fields remain required by the configuration reader.
 
 ```json
 {
-  "handle": "bot.bsky.social",
-  "llmBackend": "...",
-  "llmBaseURL": "https://...",
-  "llmApiKey": "...",
-  "llmModel": "...",
-  "systemPrompt": "...",
-  "acceptChatRequests": true,
-  "replyToAllMessages": true,
+  "handle": "bot.example.com",
+  "llmBackend": "bridge",
+  "llmBaseURL": "",
+  "llmApiKey": "",
+  "llmModel": "",
+  "systemPrompt": "",
+  "acceptChatRequests": false,
+  "replyToAllMessages": false,
   "maxReplyCharacters": 1000
 }
 ```
 
-Note: `llmBaseURL` / `llmApiKey` / `llmModel` are still required in the JSON, but the **active reply path ignores them** (see Data Flow). They feed the dormant `LlmClient` in `src/llm.rs`, not the wired-up `BridgeClient`.
+Start the bridge on `http://127.0.0.1:8789`. Set `BIRD_NEST_BASE_URL` to your Nest gateway to enable the chat loop. Without the gateway URL the daemon initializes local MLS state and exits. Set `RUST_LOG` to change the default `info` log filter. See [run and invitation commands](README.md#build-and-run).
 
-Runtime files created alongside `config.json`: `keychain.json`, `credentials.json`, `bird.db` (app storage), and `mls-state/<sanitized-did>.db` (encrypted MLS/OpenMLS state).
+## Follow a message through the daemon
 
-## Architecture / Data Flow
+1. [Startup](src/main.rs) opens Petrel’s app-password session, initializes the local store, then establishes or restores a Nest session. When enrolling a device, it persists the pending request before submission. It checks the admitted device identity, publishes its public device record and replenishes key packages.
+2. [Subscription and catch-up](src/websocket.rs) resume accepted invitations and reconcile joined-room history with the authenticated inventory. An MLS Welcome is the artifact that admits this device to a group. The invitation path can wait for the owner to publish it. The generic legacy `MLSAPIClient::get_welcome` path still returns an error after caching it. An acknowledgement requires a durable join.
+3. [The event loop](src/bot.rs) checks queued replies on delivery events and a ten-second retry timer. It checks inventory every 125 seconds. Before sending, it checks that the queued incoming message still belongs to the active room generation and device.
+4. [BridgeClient](src/bridge_client.rs) posts the decrypted text to `/message` and polls `/reply/{conversation_id}` for up to five minutes. The daemon persists the response and prepared encrypted reply so delivery can resume after a restart. See [reply tracking](src/replies.rs).
 
-Entry point: `src/main.rs`.
+## Local storage
 
-1. **Auth** — Signs in with the configured app password using Petrel Rust. Petrel resolves the DID and PDS endpoint and retains the bearer session in memory.
-2. **API client** (`src/xrpc_client.rs`, `BirdApiClient`) — Implements `catbird_mls::orchestrator::MLSAPIClient`. Sends canonical chat requests through the admitted Nest session. PDS repository calls use Petrel’s origin-bound app-password provider and refresh handling.
-3. **MLS context + orchestrator** — `MLSContext::new(...)` opens the per-DID SQLCipher DB (encrypted with the app password). `MLSOrchestrator` is wired with local impls: `SqliteStorage` (`storage.rs`), `FileCredentialStore` (`credentials.rs`), `FileKeychain` (`keychain.rs`). Startup then: `initialize(did)` → `ensure_device_registered()` → publish `blue.catbird.chat.device` record to the ATProto repo (so other clients accept our key packages) → `replenish_if_needed()` (publish key packages).
-4. **Event loop** (`src/bot.rs`, `BirdBot::run`) — Subscribes to MLS events over a DAG-CBOR WebSocket (`src/websocket.rs`, ticket obtained via the PDS proxy). On each `Message` event it decrypts via `orchestrator.process_incoming`, on `GroupReset` it records RESET_PENDING (persist-only). A 30s timer drives `sync_with_server` and deferred rejoin.
-5. **LLM reply** — The **live** path is the **bridge** (`src/bridge_client.rs`, `BridgeClient`): `main.rs` constructs `BridgeClient::new("http://127.0.0.1:8789")`. Decrypted plaintext is POSTed to the `mls-chat-channel` bridge (`/message`), then it polls `/reply/:conversation_id` for the response generated by Claude Code. The reply is sent back via `orchestrator.send_message`.
-   - `src/llm.rs` (`LlmClient`, an OpenClaw / OpenAI-compatible chat-completions gateway using `llmBaseURL`/`llmApiKey`/`llmModel`) is the **alternate, currently-unwired** LLM backend. It is not constructed in `main.rs`. Don't describe it as the active path.
+`bird.db` holds application and reply state. `mls-state/<sanitized-did>.db` holds the SQLCipher-encrypted MLS state. New MLS databases get a random key saved in the adjacent `.key` file. On first access to an older database without a key file, the daemon uses the app password for compatibility. Preserve the database and its key together. The profile also contains `keychain.json` and `credentials.json`. On macOS the opaque Nest session uses the system Keychain and is scoped to the account DID.
 
-## Key Dependencies
+## Shared contracts
 
-- **`catbird_mls` (`../catbird-mls`, path dep)** — MLS protocol + orchestrator (OpenMLS, recovery policy, sync). BIRDaemon implements the orchestrator's `MLSAPIClient` / `MLSStorageBackend` / `CredentialStore` / `KeychainAccess` traits and consumes its types (`ConversationState`, `IncomingEnvelope`, etc.) **directly**. Enables the legacy orchestrator adapter.
-- **Petrel Rust** (`../Petrel/rust`) handles PDS identity resolution, authentication and XRPC requests.
-- **PetrelCatbird** (`../PetrelCatbird/rust/petrel-catbird`) supplies the generated chat models.
-- `rusqlite` with `bundled-sqlcipher`, `tokio-tungstenite` (WebSocket), `ciborium` (DAG-CBOR frames), `reqwest` (rustls).
-
-## Gotchas
-
-- **Shared MLS contracts.** Recheck the storage and enrollment tests when updating the pinned shared SDK. The bot implements its orchestrator callback traits directly.
-- **CMake 4.x / `audiopus_sys` (workspace backlog N2):** `catbird-mls` transitively pulls in `audiopus_sys`, which fails under CMake 4.x. **This crate already handles it** — `.cargo/config.toml` sets `CMAKE_POLICY_VERSION_MINIMUM = "3.5"`, so no manual export is needed when building from this directory. (Unlike sibling crates, where you must export it yourself.)
-- **The bridge must be running.** The live reply path requires the `mls-chat-channel` bridge listening on `http://127.0.0.1:8789`. If it's down, replies fail (the daemon logs the error but sends nothing).
-- **App password is dual-purpose:** it authenticates Bluesky *and* serves as the SQLCipher key for the MLS DB. Changing it orphans the existing encrypted state.
-- **Never inline External Commits.** The bot intentionally avoids proactive/inline rejoins — it flags `NEEDS_REJOIN` and lets the 30s sync loop drive recovery. This is deliberate epoch-inflation discipline; preserve it (`record_group_reset` is persist-only, recovery is deferred/reactive).
-- **Device-limit cleanup is aggressive.** If `ensure_device_registered()` hits the device limit, the startup handler in `main.rs` removes **all** previously registered devices to make room before retrying. Be aware when running multiple instances for the same account.
-- **Messages beyond the epoch retention window are dropped.** `MAX_PAST_EPOCHS = 5`; messages from epochs older than `local_epoch - 5` are discarded rather than recovered.
-- **Pending Welcome join is fail-closed until shared core exposes a post-join acknowledgement hook.** BIRDaemon fetches device-addressed Welcomes only from the retained `getConversations` inventory session and can construct the canonical `acknowledgeWelcome` mutation, but it must acknowledge only after `process_welcome` and durable local join succeed. The current `MLSAPIClient::get_welcome` contract has no such success callback, so BIRDaemon caches the exact Welcome and returns an explicit unsupported error instead of acknowledging early or pretending the join is complete.
-- **Raw key-package lookup and hash reconciliation are intentionally unsupported.** The clean-chat protocol exposes `getDevices` addressability/counts and signed `replenishKeyPackages`, but no endpoint that exports reserved KeyPackage bytes or implements the old `syncKeyPackages` mutation. BIRDaemon returns explicit errors for those legacy trait methods; it never falls back to nonexistent `blue.catbird.chat.getKeyPackages` or reports a fabricated zero-change sync.
-
-## Coding Style
-
-- Standard Rust. Run `cargo fmt` and `cargo clippy` before committing.
-- Commit prefix convention: `BIRDaemon: ...` (imperative mood), matching workspace conventions.
+BIRDaemon implements the shared MLS orchestrator’s API, storage, credentials and keychain interfaces. Keep enrollment, Welcome and offline-reply tests aligned with the pinned SDK. The delivery service accepts signed key-package replenishment. Legacy operations that request raw reserved key packages or reconcile the old key-package hash list return explicit errors.
