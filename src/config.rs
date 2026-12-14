@@ -4,6 +4,7 @@ use std::path::PathBuf;
 /// BIRDaemon configuration loaded from JSON + .env files.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[allow(dead_code)]
 pub struct BirdConfig {
     pub handle: String,
     pub llm_backend: String,

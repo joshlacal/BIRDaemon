@@ -579,6 +579,7 @@ impl SqliteStorage {
         .optional()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn persisted_state(
         conversation_id: &str,
         state: &str,
@@ -676,14 +677,6 @@ impl SqliteStorage {
             ConversationState::ResetPending { .. } => "ResetPending",
             ConversationState::Quarantined { .. } => "Quarantined",
             ConversationState::Failed => "Failed",
-        }
-    }
-
-    fn parse_join_method(s: &str) -> JoinMethod {
-        match s {
-            "Welcome" => JoinMethod::Welcome,
-            "ExternalCommit" => JoinMethod::ExternalCommit,
-            _ => JoinMethod::Creator,
         }
     }
 

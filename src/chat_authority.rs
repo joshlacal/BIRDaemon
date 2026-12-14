@@ -9,7 +9,7 @@ use std::fmt;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use base64::engine::general_purpose::{STANDARD as B64, URL_SAFE_NO_PAD};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use openmls_basic_credential::SignatureKeyPair;
 use rand::RngCore;
@@ -89,6 +89,7 @@ pub(crate) struct DeviceView {
 }
 
 impl DeviceView {
+    #[cfg(test)]
     pub(crate) fn new(device_id: String, auth_generation: i64) -> Self {
         Self {
             device_id,
@@ -191,6 +192,7 @@ impl AuthoritySnapshot {
 
     /// Admit only after `/auth/session` and `getOwnDevices` have both proved
     /// the same DID/device/generation/signer tuple.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn admit(
         session_handle: String,
         session: &SessionInfo,
@@ -261,12 +263,14 @@ impl AuthoritySnapshot {
         &self.signer_public_key
     }
 
+    #[allow(dead_code)]
     pub(crate) fn signer_version(&self) -> u64 {
         self.signer_version
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
 pub(crate) enum InvalidationReason {
     AccountChanged,
     LoggedOut,
@@ -277,24 +281,24 @@ pub(crate) enum InvalidationReason {
     Forbidden,
 }
 
+type InvalidationHook = Arc<dyn Fn(InvalidationReason) -> Result<(), AuthorityError> + Send + Sync>;
+
 /// Shared state whose lock protects replacement and invalidation. A caller
 /// clones one snapshot before starting a request; later revocation cannot
 /// mutate that in-flight request's tuple.
 #[derive(Clone, Default)]
 pub(crate) struct AuthorityState {
     current: Arc<RwLock<Option<AuthoritySnapshot>>>,
-    invalidation_hook:
-        Option<Arc<dyn Fn(InvalidationReason) -> Result<(), AuthorityError> + Send + Sync>>,
+    invalidation_hook: Option<InvalidationHook>,
 }
 
 impl AuthorityState {
+    #[cfg(test)]
     pub(crate) fn new() -> Self {
         Self::default()
     }
 
-    pub(crate) fn with_invalidation_hook(
-        hook: Arc<dyn Fn(InvalidationReason) -> Result<(), AuthorityError> + Send + Sync>,
-    ) -> Self {
+    pub(crate) fn with_invalidation_hook(hook: InvalidationHook) -> Self {
         Self {
             current: Arc::new(RwLock::new(None)),
             invalidation_hook: Some(hook),
@@ -312,6 +316,7 @@ impl AuthorityState {
             .clone()
     }
 
+    #[cfg(test)]
     pub(crate) fn invalidate(&self, reason: InvalidationReason) -> Result<(), AuthorityError> {
         let mut current = self.current.write().expect("authority state poisoned");
         *current = None;
@@ -503,6 +508,7 @@ pub(crate) fn random_browser_nonce() -> String {
     URL_SAFE_NO_PAD.encode(nonce)
 }
 
+#[cfg(test)]
 pub(crate) fn redact_secrets(input: &str) -> String {
     let lower = input.to_ascii_lowercase();
     let labels = [
@@ -561,10 +567,21 @@ impl NestClient {
         {
             return Err(AuthorityError::InvalidUrl);
         }
-        Ok(Self {
-            http: reqwest::Client::new(),
-            base_url,
-        })
+        let is_loopback = match base_url.host() {
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+            None => false,
+        };
+        let http = if is_loopback {
+            reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .map_err(|_| AuthorityError::Transport)?
+        } else {
+            reqwest::Client::new()
+        };
+        Ok(Self { http, base_url })
     }
 
     fn endpoint(&self, path: &str) -> Result<Url, AuthorityError> {
@@ -1027,6 +1044,7 @@ fn parse_device_view(device: crate::chat::defs::DeviceView) -> Result<DeviceView
         .checked_add(device.reserved_package_count);
     if device.auth_generation < 1
         || device.status.as_str().is_empty()
+        || device.verification_tier.as_str().is_empty()
         || signature_public_key.len() != 32
         || derive_key_id(&signature_public_key) != device.key_id.as_str()
         || device.available_package_count < 0
@@ -1066,6 +1084,7 @@ fn unix_now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::engine::general_purpose::STANDARD as B64;
 
     const DID: &str = "did:plc:z72i7hdynmk67x4h5wqf3s6a";
     const DEVICE: &str = "11111111-1111-4111-8111-111111111111";
@@ -1226,7 +1245,8 @@ mod tests {
                 "reservedPackageCount": 0,
                 "signaturePublicKey": {"$bytes": B64.encode([0_u8; 32])},
                 "status": "active",
-                "updatedAt": "2026-08-23T12:00:00.000Z"
+                "updatedAt": "2026-08-23T12:00:00.000Z",
+                "verificationTier": "verified"
             }}],
             "snapshotExpiresAt": "2099-08-23T12:05:00.000Z"
         })
@@ -1278,7 +1298,8 @@ mod tests {
                 "reservedPackageCount": 0,
                 "signaturePublicKey": {"$bytes": B64.encode([0_u8; 32])},
                 "status": "active",
-                "updatedAt": "2026-08-23T12:00:00.000Z"
+                "updatedAt": "2026-08-23T12:00:00.000Z",
+                "verificationTier": "verified"
             }}],
             "snapshotExpiresAt": "2099-08-23T12:05:00.000Z"
         })
@@ -1333,7 +1354,8 @@ mod tests {
                             "reservedPackageCount": 0,
                             "signaturePublicKey": {"$bytes": B64.encode([0_u8; 32])},
                             "status": "active",
-                            "updatedAt": "2026-08-23T12:00:00.000Z"
+                            "updatedAt": "2026-08-23T12:00:00.000Z",
+                            "verificationTier": "verified"
                         }
                     }),
                     true,
@@ -1350,7 +1372,8 @@ mod tests {
                             "reservedPackageCount": 0,
                             "signaturePublicKey": {"$bytes": B64.encode([0_u8; 32])},
                             "status": "active",
-                            "updatedAt": "2026-08-23T12:00:00.000Z"
+                            "updatedAt": "2026-08-23T12:00:00.000Z",
+                            "verificationTier": "verified"
                         }
                     }),
                     false,
@@ -1403,7 +1426,7 @@ mod tests {
             "opaque-session".into(),
             &session,
             DID,
-            &[device.clone()],
+            std::slice::from_ref(&device),
             DEVICE,
             7,
             derive_key_id(&[0; 32]),
@@ -1436,7 +1459,7 @@ mod tests {
                 "opaque-session".into(),
                 &wrong_did,
                 DID,
-                &[device.clone()],
+                std::slice::from_ref(&device),
                 DEVICE,
                 7,
                 derive_key_id(&[0; 32]),
@@ -1450,7 +1473,7 @@ mod tests {
                 "opaque-session".into(),
                 &session,
                 DID,
-                &[device.clone()],
+                std::slice::from_ref(&device),
                 DEVICE,
                 8,
                 derive_key_id(&[0; 32]),

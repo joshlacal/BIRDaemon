@@ -31,6 +31,7 @@ use crate::pds_session::PdsSession;
 
 /// Trait for preparing signed clean-chat requests without leaking credentials.
 #[async_trait]
+#[allow(dead_code)]
 pub trait CleanChatRequestSigner: Send + Sync {
     async fn prepare_signed_request(
         &self,
@@ -92,6 +93,7 @@ struct CachedPendingWelcome {
     transition_seq: i64,
     coordinates: crate::chat::defs::ConversationCoordinates,
     opaque_welcome: Vec<u8>,
+    #[allow(dead_code)]
     acknowledgement_idempotency_key: String,
 }
 
@@ -815,6 +817,7 @@ fn validate_device_inventory_item(device: &crate::chat::defs::DeviceView) -> Res
         || parsed.to_string() != device.device_id.as_str()
         || device.auth_generation < 1
         || device.status.as_str().is_empty()
+        || device.verification_tier.as_str().is_empty()
         || device.signature_public_key.0.len() != 32
         || derive_key_id(device.signature_public_key.0.as_slice()) != device.key_id.as_str()
         || device.available_package_count < 0
@@ -1449,6 +1452,7 @@ impl BirdApiClient {
     /// durably stored the MLS join. The shared orchestrator currently lacks
     /// that post-join hook, so this method is intentionally not called from
     /// `get_welcome` and must never be moved there.
+    #[allow(dead_code)]
     pub(crate) async fn acknowledge_cached_welcome_after_join(
         &self,
         conversation_id: &str,
@@ -1551,6 +1555,7 @@ impl BirdApiClient {
     /// inherent compatibility helper for the daemon's receive/reply loop and
     /// runtime tests. It is deliberately not part of `MLSAPIClient`, and it
     /// keeps the stable conversation ID separate from the MLS group ID.
+    #[allow(dead_code)]
     pub async fn send_message_with_id(
         &self,
         convo_id: &str,
@@ -1796,6 +1801,7 @@ fn typing_transport_unavailable() -> OrchestratorError {
 /// `epochAuthenticator` (ADR-002 / spec §8.6) and `failureMode` (ADR-008 D1 /
 /// spec §8.6.1) are only included when present so pre-A7 / pre-D1 servers
 /// continue to accept the call.
+#[allow(dead_code, clippy::too_many_arguments)]
 fn build_application_send_body(
     actor_did: &str,
     actor_device_id: &str,
@@ -2023,6 +2029,35 @@ mod tests {
                 "actorDeviceId": "70707070-7070-4070-b070-707070707070",
             }}
         });
+        for (op, path) in [
+            (
+                CanonicalOperation::GetInviteLinkPreview,
+                "/xrpc/blue.catbird.chat.getInviteLinkPreview?actorDeviceId=70707070-7070-4070-b070-707070707070",
+            ),
+            (
+                CanonicalOperation::ListInviteLinks,
+                "/xrpc/blue.catbird.chat.listInviteLinks?actorDeviceId=70707070-7070-4070-b070-707070707070",
+            ),
+            (
+                CanonicalOperation::ListJoinRequests,
+                "/xrpc/blue.catbird.chat.listJoinRequests?actorDeviceId=70707070-7070-4070-b070-707070707070",
+            ),
+            (
+                CanonicalOperation::ListOwnJoinRequests,
+                "/xrpc/blue.catbird.chat.listOwnJoinRequests?actorDeviceId=70707070-7070-4070-b070-707070707070",
+            ),
+        ] {
+            assert!(validate_prepared_request_scope(
+                &request(op, "GET", path, None),
+                &snapshot,
+            )
+            .is_ok());
+            assert!(validate_prepared_request_scope(
+                &request(op, "POST", path, Some(valid_body.clone())),
+                &snapshot,
+            )
+            .is_err());
+        }
         assert!(validate_prepared_request_scope(
             &request(
                 CanonicalOperation::SendMessage,

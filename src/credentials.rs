@@ -130,11 +130,6 @@ impl FileCredentialStore {
         Ok(())
     }
 
-    fn get_string(&self, user_did: &str, field: &str) -> Option<String> {
-        let data = self.data.lock().unwrap();
-        data.get(&Self::key(user_did, field)).cloned()
-    }
-
     fn get_bytes(&self, user_did: &str, field: &str) -> Result<Option<Vec<u8>>> {
         let data = self.data.lock().unwrap();
         match data.get(&Self::key(user_did, field)) {
@@ -922,6 +917,10 @@ mod tests {
         )
         .unwrap();
         assert!(body.as_object_mut().unwrap().remove("$type").is_some());
+        assert_eq!(
+            body["capability"]["cipherSuite"],
+            "MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519"
+        );
         let bytes = serde_json::to_vec_pretty(&serde_json::json!({
             "signedRequest": {"body": body, "signature": {"$bytes": B64.encode([0; 64])}}
         }))
