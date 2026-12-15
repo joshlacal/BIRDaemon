@@ -942,6 +942,7 @@ async fn key_package_stats_paginate_and_count_only_the_admitted_device() {
                     "updatedAt": "2026-08-23T12:00:00.000Z",
                     "availablePackageCount": available,
                     "reservedPackageCount": reserved,
+                    "verificationTier": "verified",
                 }}],
                 "hasMore": has_more,
                 "nextPageCursor": next_cursor,
@@ -1132,7 +1133,8 @@ async fn test_process_restart_recovery_and_stale_rejection() {
                     "reservedPackageCount": 0,
                     "createdAt": "2026-08-23T12:00:00.000Z",
                     "updatedAt": "2026-08-23T12:00:00.000Z",
-                    "signaturePublicKey": {"$bytes": B64.encode(signer.public())}
+                    "signaturePublicKey": {"$bytes": B64.encode(signer.public())},
+                    "verificationTier": "verified"
                 }
             }]
         })
@@ -1283,7 +1285,8 @@ async fn real_orchestrator_reuses_the_admitted_device_scoped_identity() {
                     "createdAt": "2026-08-23T12:00:00.000Z",
                     "updatedAt": "2026-08-23T12:00:00.000Z",
                     "availablePackageCount": 20,
-                    "reservedPackageCount": 2
+                    "reservedPackageCount": 2,
+                    "verificationTier": "verified"
                 }}],
                 "hasMore": false,
                 "snapshotExpiresAt": "2099-08-23T12:15:00.000Z"

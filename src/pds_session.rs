@@ -57,6 +57,7 @@ impl PdsSession {
             .await?)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn exchange(
         &self,
         endpoint: &str,

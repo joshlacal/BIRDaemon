@@ -25,6 +25,7 @@ pub struct BirdBot {
     api_client: Arc<BirdApiClient>,
     orchestrator: Arc<BirdOrchestrator>,
     llm: Arc<BridgeClient>,
+    #[allow(dead_code)]
     config: BirdConfig,
     sync: Arc<Mutex<()>>,
 }
@@ -171,67 +172,6 @@ impl BirdBot {
         }
         Ok(())
     }
-
-    // handle_message is now the free function handle_message_bg() below
-
-    async fn begin_typing_signal(
-        &self,
-        conversation_id: &str,
-    ) -> Option<tokio::task::JoinHandle<()>> {
-        if let Err(e) = self
-            .api_client
-            .send_typing_indicator(conversation_id, true)
-            .await
-        {
-            tracing::debug!("Failed to send typing start: {}", e);
-        }
-
-        let api_client = Arc::clone(&self.api_client);
-        let convo_id = conversation_id.to_string();
-        Some(tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-                if let Err(e) = api_client.send_typing_indicator(&convo_id, true).await {
-                    tracing::debug!("Failed to send typing heartbeat: {}", e);
-                }
-            }
-        }))
-    }
-
-    async fn end_typing_signal(
-        &self,
-        conversation_id: &str,
-        heartbeat: Option<tokio::task::JoinHandle<()>>,
-    ) {
-        if let Some(handle) = heartbeat {
-            handle.abort();
-        }
-
-        if let Err(e) = self
-            .api_client
-            .send_typing_indicator(conversation_id, false)
-            .await
-        {
-            tracing::debug!("Failed to send typing stop: {}", e);
-        }
-    }
-
-    /// Download an encrypted image blob and decrypt it.
-    async fn download_and_decrypt_image(
-        &self,
-        image: &catbird_mls::orchestrator::types::MLSImageEmbed,
-    ) -> anyhow::Result<Vec<u8>> {
-        tracing::info!(blob_id = %image.blob_id, "Downloading image blob");
-        let encrypted = self.api_client.get_blob(&image.blob_id).await?;
-        let plaintext = decrypt_blob(&encrypted, &image.key, &image.iv, &image.sha256)?;
-        tracing::info!(
-            blob_id = %image.blob_id,
-            size = plaintext.len(),
-            "Image blob decrypted"
-        );
-        Ok(plaintext)
-    }
-
     /// Run periodic sync and trigger WebSocket reconnect if new conversations are discovered.
     async fn sync_and_reconnect_if_needed(&self, ws_reconnect: &Arc<Notify>) {
         let _guard = self.sync.lock().await;
@@ -410,7 +350,7 @@ async fn generate_reply(
             let _ = api_client
                 .send_typing_indicator(conversation_id, false)
                 .await;
-            return Err(e.into());
+            return Err(e);
         }
     };
 
