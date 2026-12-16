@@ -1,27 +1,31 @@
 # BIRDaemon maintainer guide
 
-BIRDaemon runs an encrypted chat bot as the Rust binary `bird-daemon`. It signs in to the account’s personal data server (PDS) through Petrel and enrolls a device through the Nest gateway. It forwards incoming message text to the local `mls-chat-channel` bridge for a reply.
+`BIRDaemon` runs a headless end-to-end encrypted MLS (`0x0010` `MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519` on OpenMLS `0.10.0-rc.1`) chatbot as the Rust binary `bird-daemon`. It authenticates to the bot account's AT Protocol personal data server (PDS) through the Petrel Rust SDK (`petrel`, `petrel-core`, `petrel-catbird`), enrolls an encrypted-chat device through the `nest` gateway, and relays decrypted incoming messages to the local `mls-chat-channel` HTTP bridge for replies. The crate enforces `#![forbid(unsafe_code)]` in [src/main.rs](src/main.rs).
 
 ## Build and check
 
-From the repository root, place the five sibling repositories at the revisions in [the provenance manifest](scripts/canonical-sibling-provenance.env). The checker resolves the locked Cargo graph and checks the sibling trees. Cargo applies the CMake 4 compatibility setting for `audiopus_sys` from [.cargo/config.toml](.cargo/config.toml).
+Place the five sibling repositories (`catbird-mls`, `catbird-atproto`, `labyrinth`, `Petrel`, `PetrelCatbird`) alongside `BIRDaemon/` at the Partridge-cutover (`blue.catbird.partridge.*`) revisions recorded in [scripts/canonical-sibling-provenance.env](scripts/canonical-sibling-provenance.env). [scripts/check-canonical-sibling-provenance.sh](scripts/check-canonical-sibling-provenance.sh) validates the locked `Cargo.lock` dependency graph and sibling working trees.
+
+`BIRDaemon` transitively builds `audiopus_sys` via `catbird_mls` (`features = ["legacy-orchestrator"]`). [`.cargo/config.toml`](.cargo/config.toml) sets `CMAKE_POLICY_VERSION_MINIMUM = "3.5"` so CMake 4.x builds succeed from the repository root; export `CMAKE_POLICY_VERSION_MINIMUM=3.5` in your shell if invoking Cargo from another working directory. On the shared development machine, lease the `cargo` slot via `ctl`:
 
 ```sh
+export CMAKE_POLICY_VERSION_MINIMUM=3.5
 scripts/check-canonical-sibling-provenance.sh
-cargo build --release --locked
-cargo test --locked
-cargo fmt --check
-cargo clippy --locked --all-targets
+
+ctl run --slot cargo -- cargo build --release --locked
+ctl run --slot cargo -- cargo test --locked
+ctl run --slot cargo -- cargo fmt --check
+ctl run --slot cargo -- cargo clippy --locked --all-targets
 ```
 
-Use the workspace’s Cargo slot for builds and tests on the shared development machine. Use the imperative commit prefix `BIRDaemon:`.
+Use the scoped imperative commit prefix `BIRDaemon: <summary>` and use `jj` as the sole VCS writer.
 
 ## Configure a profile
 
-The default data directory is `~/Library/Application Support/BirdDaemon`. Set `BIRD_DATA_DIR` in the process environment before launch to choose another directory. Create both files below in that directory.
+The default profile directory is `~/Library/Application Support/BirdDaemon`. Override it with `BIRD_DATA_DIR` before launch. Populate both files below inside the profile directory:
 
-- In `.env`, set `BIRD_APP_PASSWORD` to the bot account’s app password. The loader requires the file.
-- In `config.json`, provide every field shown below. Replace the example handle with your bot’s handle. The current bridge path uses its own agent configuration. The model, prompt and reply-policy fields remain required by the configuration reader.
+- `.env`: set `BIRD_APP_PASSWORD` to the bot account's AT Protocol app password (required at startup).
+- `config.json`: include every field below (replacing `handle` with the bot's AT Protocol handle; `llm*`, `systemPrompt`, and policy fields remain required by the config deserializer even when `llmBackend` is `"bridge"`):
 
 ```json
 {
@@ -37,19 +41,21 @@ The default data directory is `~/Library/Application Support/BirdDaemon`. Set `B
 }
 ```
 
-Start the bridge on `http://127.0.0.1:8789`. Set `BIRD_NEST_BASE_URL` to your Nest gateway to enable the chat loop. Without the gateway URL the daemon initializes local MLS state and exits. Set `RUST_LOG` to change the default `info` log filter. See [run and invitation commands](README.md#build-and-run).
+Start the reply bridge on `http://127.0.0.1:8789` and set `BIRD_NEST_BASE_URL` (for example `https://api.catbird.blue`) to enable the live chat loop. Without `BIRD_NEST_BASE_URL`, `bird-daemon` initializes local SQLCipher MLS state and exits cleanly. Override the default `info` tracing filter with `RUST_LOG`. See [README.md](README.md#build-and-run) for invitation acceptance commands.
 
 ## Follow a message through the daemon
 
-1. [Startup](src/main.rs) opens Petrel’s app-password session, initializes the local store, then establishes or restores a Nest session. When enrolling a device, it persists the pending request before submission. It checks the admitted device identity, publishes its public device record and replenishes key packages.
-2. [Subscription and catch-up](src/websocket.rs) resume accepted invitations and reconcile joined-room history with the authenticated inventory. An MLS Welcome is the artifact that admits this device to a group. The invitation path can wait for the owner to publish it. The generic legacy `MLSAPIClient::get_welcome` path still returns an error after caching it. An acknowledgement requires a durable join.
-3. [The event loop](src/bot.rs) checks queued replies on delivery events and a ten-second retry timer. It checks inventory every 125 seconds. Before sending, it checks that the queued incoming message still belongs to the active room generation and device.
-4. [BridgeClient](src/bridge_client.rs) posts the decrypted text to `/message` and polls `/reply/{conversation_id}` for up to five minutes. The daemon persists the response and prepared encrypted reply so delivery can resume after a restart. See [reply tracking](src/replies.rs).
+1. **[Startup](src/main.rs) & [TLS](src/tls.rs):** Installs the `rustls` `aws-lc-rs` `CryptoProvider`, opens Petrel's app-password PDS session ([src/pds_session.rs](src/pds_session.rs)), initializes SQLCipher storage, and establishes or restores the `nest` device session ([src/chat_authority.rs](src/chat_authority.rs)). During device enrollment, pending request material is persisted before submission; transient `nest` outages preserve saved enrollment rather than wiping admitted credentials. Once admitted, the daemon signs `nest` chat reads with the enrolled device key ([src/xrpc_client.rs](src/xrpc_client.rs)), publishes its device record (including `verificationTier` compatibility in generated `petrel-catbird` DTOs), and replenishes signed key packages.
+2. **[Subscription, Welcome cursor, and legacy cursor seeding](src/websocket.rs):** Resumes accepted invitations and reconciles joined-room history against authenticated inventory (including signed `inviteLink*` and `joinRequest*` union variants). Group admission is strictly MLS Welcome-based (no unsolicited External Commits). Before live sync runs, upgraded rooms without a saved SDK cursor are seeded from the first authenticated snapshot so historical pre-upgrade traffic is not replayed, and Welcome processing advances the cursor only for the exact accepted Welcome (`#11`), isolating delayed or unrelated Welcomes.
+3. **[Event loop](src/bot.rs):** Processes queued replies on live WebSocket delivery events, a 10-second retry tick, and a 125-second inventory reconciliation timer. Before transmitting a reply, it verifies that the triggering message still belongs to the active room generation and enrolled device.
+4. **[BridgeClient](src/bridge_client.rs) & [reply tracking](src/replies.rs):** Posts decrypted text to `http://127.0.0.1:8789/message` and long-polls `/reply/{conversation_id}` for up to five minutes, applying explicit loopback `no_proxy` rules so host proxy environment variables never hijack `127.0.0.1` / `localhost` bridge traffic (`#14`). Both the bridge plaintext response and prepared MLS ciphertext are persisted in `bird.db` so interrupted sends resume idempotently across restarts.
 
 ## Local storage
 
-`bird.db` holds application and reply state. `mls-state/<sanitized-did>.db` holds the SQLCipher-encrypted MLS state. New MLS databases get a random key saved in the adjacent `.key` file. On first access to an older database without a key file, the daemon uses the app password for compatibility. Preserve the database and its key together. The profile also contains `keychain.json` and `credentials.json`. On macOS the opaque Nest session uses the system Keychain and is scoped to the account DID.
+- `bird.db`: SQLite database for application state, cursors, and durable reply queues ([src/storage.rs](src/storage.rs), [src/storage/replies.rs](src/storage/replies.rs)).
+- `mls-state/<sanitized-did>.db` + `.key`: SQLCipher-encrypted OpenMLS `0.10.0-rc.1` (`0x0010`) state. Fresh databases generate a random key stored in the adjacent `.key` file; pre-existing databases without a `.key` file fall back to the app password for backward compatibility. Back up `.db` and `.key` together.
+- `keychain.json` & `credentials.json`: Local MLS credential and signing metadata; on macOS, the opaque `nest` gateway session is stored in the system Keychain scoped to the account DID.
 
 ## Shared contracts
 
-BIRDaemon implements the shared MLS orchestrator’s API, storage, credentials and keychain interfaces. Keep enrollment, Welcome and offline-reply tests aligned with the pinned SDK. The delivery service accepts signed key-package replenishment. Legacy operations that request raw reserved key packages or reconcile the old key-package hash list return explicit errors.
+`BIRDaemon` implements `catbird_mls`'s `legacy-orchestrator` API, storage, credentials, and keychain traits while pinning the unified Partridge (`blue.catbird.partridge.*`) sibling commits in `scripts/canonical-sibling-provenance.env`. Keep enrollment, exact-Welcome cursor advancement, legacy cursor seeding, and offline-reply tests ([src/canonical_runtime_tests.rs](src/canonical_runtime_tests.rs)) green whenever bumping `catbird-mls`, `Petrel`, or `PetrelCatbird`. Legacy endpoints that request raw reserved key packages or reconcile deprecated hash lists intentionally return explicit errors in favor of signed key-package replenishment.
