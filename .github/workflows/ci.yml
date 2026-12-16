@@ -1,0 +1,59 @@
+name: Validate BIRDaemon
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bird-daemon-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CMAKE_POLICY_VERSION_MINIMUM: '3.5'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          path: BIRDaemon
+          persist-credentials: false
+      - name: Check out the exact siblings and compiler from the provenance manifest
+        working-directory: BIRDaemon
+        run: |
+          set -euo pipefail
+          manifest=scripts/canonical-sibling-provenance.env
+          read_pin() {
+            awk -F= -v key="$1" '$1 == key {print $2}' "$manifest"
+          }
+          for pair in catbird-mls:CATBIRD_MLS catbird-atproto:CATBIRD_ATPROTO \
+                      labyrinth:LABYRINTH Petrel:PETREL PetrelCatbird:PETREL_CATBIRD; do
+            repo=${pair%%:*}
+            rev=$(read_pin "${pair#*:}_COMMIT")
+            [[ "$rev" =~ ^[0-9a-f]{40}$ ]]
+            git init -q "../$repo"
+            git -C "../$repo" fetch -q --depth 1 "https://github.com/joshlacal/$repo" "$rev"
+            git -C "../$repo" checkout -q --detach FETCH_HEAD
+          done
+          toolchain=$(read_pin RUST_TOOLCHAIN)
+          [[ "$toolchain" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          rustup toolchain install "$toolchain" --profile minimal --component rustfmt,clippy
+          echo "RUSTUP_TOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
+      - name: Verify lock digest, resolved paths, source trees and MLS features
+        working-directory: BIRDaemon
+        run: scripts/check-canonical-sibling-provenance.sh
+      - name: Check formatting, lint and test
+        working-directory: BIRDaemon
+        run: |
+          set -euo pipefail
+          cargo fmt --all --check
+          cargo clippy --locked --all-targets
+          cargo test --locked --all-targets
