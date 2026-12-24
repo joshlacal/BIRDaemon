@@ -7,8 +7,12 @@ import path from "node:path";
 const CODE_MS = 5 * 60_000;
 const ACCESS_MS = 24 * 3_600_000;
 const REFRESH_MS = 90 * 24 * 3_600_000;
+// Clients may repeat a refresh whose answer they never got.
+const REFRESH_GRACE_MS = 60_000;
 const MAX_CLIENTS = 50;
-const MAX_ATTEMPTS_PER_MINUTE = 10;
+const MAX_PENDING = 200;
+const PENDING_MS = 10 * 60_000;
+const MAX_URI = 300;
 
 const sha256 = (text) => crypto.createHash("sha256").update(text).digest("base64url");
 const token = () => crypto.randomBytes(32).toString("base64url");
@@ -32,8 +36,32 @@ export class OAuthError extends Error {
   }
 }
 
+/** Counts events per source and overall, so one stranger cannot use up everyone's tries. */
+class Limit {
+  #events = [];
+
+  constructor({ perSource, overall, windowMs }) {
+    Object.assign(this, { perSource, overall, windowMs });
+  }
+
+  take(source, now) {
+    this.#events = this.#events.filter((event) => now - event.at < this.windowMs);
+    if (this.#events.length >= this.overall) return false;
+    if (this.#events.filter((event) => event.source === source).length >= this.perSource) return false;
+    this.#events.push({ source, at: now });
+    return true;
+  }
+
+  forget(source) {
+    this.#events = this.#events.filter((event) => event.source !== source);
+  }
+}
+
 export class OAuth {
-  #attempts = [];
+  #attempts = new Limit({ perSource: 10, overall: 100, windowMs: 60_000 });
+  #registrations = new Limit({ perSource: 5, overall: MAX_PENDING, windowMs: PENDING_MS });
+  // Registered but not yet approved with the passphrase. Never written to disk.
+  #pending = new Map();
   #codes = new Map();
 
   constructor({ statePath, passphrase, redirectHosts, now = Date.now }) {
@@ -42,9 +70,9 @@ export class OAuth {
     this.passphrase = passphrase;
     this.redirectHosts = redirectHosts;
     this.now = now;
-    this.state = fs.existsSync(statePath)
-      ? JSON.parse(fs.readFileSync(statePath, "utf8"))
-      : { clients: {}, access: {}, refresh: {} };
+    const saved = fs.existsSync(statePath) ? JSON.parse(fs.readFileSync(statePath, "utf8")) : null;
+    // Clients approved with an earlier passphrase are not carried over.
+    this.state = saved?.salt === passphrase.salt ? saved : { salt: passphrase.salt, clients: {}, access: {}, refresh: {} };
   }
 
   #save() {
@@ -77,29 +105,33 @@ export class OAuth {
   #redirectAllowed(uri) {
     try {
       const url = new URL(uri);
-      return url.protocol === "https:" && !url.username && !url.hash && this.redirectHosts.includes(url.host);
+      return uri.length <= MAX_URI && url.protocol === "https:" && !url.username && !url.hash && this.redirectHosts.includes(url.host);
     } catch {
       return false;
     }
   }
 
-  register(body) {
+  register(body, source) {
     const uris = body?.redirect_uris;
     if (!Array.isArray(uris) || !uris.length || uris.length > 5 || !uris.every((uri) => this.#redirectAllowed(uri))) {
       throw new OAuthError(400, "invalid_redirect_uri", `redirect_uris must be https on ${this.redirectHosts.join(" or ")}`);
     }
-    // Registration is open, as the MCP spec needs, so unused registrations make room.
-    const inUse = new Set(Object.values(this.state.refresh).map((grant) => grant.client));
-    const unused = Object.keys(this.state.clients).filter((id) => !inUse.has(id));
-    while (Object.keys(this.state.clients).length >= MAX_CLIENTS && unused.length) {
-      delete this.state.clients[unused.shift()];
+    // Registration is open, as the MCP spec needs, so it is limited and kept in memory
+    // until the owner approves the client.
+    const now = this.now();
+    if (!this.#registrations.take(source, now)) {
+      throw new OAuthError(429, "slow_down", "Too many registrations. Wait ten minutes.");
+    }
+    for (const id of this.#pending.keys()) {
+      if (this.#pending.size < MAX_PENDING) break;
+      this.#pending.delete(id); // Oldest first; the overall limit keeps recent ones safe.
     }
     const id = token();
-    this.state.clients[id] = { name: String(body.client_name ?? "MCP client").slice(0, 60), redirect_uris: uris };
-    this.#save();
+    const client = { name: String(body.client_name ?? "MCP client").slice(0, 60), redirect_uris: uris };
+    this.#pending.set(id, client);
     return {
       client_id: id,
-      client_name: this.state.clients[id].name,
+      client_name: client.name,
       redirect_uris: uris,
       grant_types: ["authorization_code", "refresh_token"],
       response_types: ["code"],
@@ -109,7 +141,8 @@ export class OAuth {
 
   /** Checks an authorization request; a bad client or redirect never gets a redirect. */
   #checkRequest(q) {
-    const client = Object.hasOwn(this.state.clients, q.client_id ?? "") ? this.state.clients[q.client_id] : null;
+    const id = q.client_id ?? "";
+    const client = this.#pending.get(id) ?? (Object.hasOwn(this.state.clients, id) ? this.state.clients[id] : null);
     if (!client) throw new OAuthError(400, "invalid_client", "unknown client_id; remove the connector and add it again");
     if (!client.redirect_uris.includes(q.redirect_uri)) {
       throw new OAuthError(400, "invalid_request", "redirect_uri does not match the registered one");
@@ -137,19 +170,27 @@ ${error ? `<p role="alert"><b>${escapeHtml(error)}</b></p>` : ""}
 <button>Connect</button></form></html>`;
   }
 
-  /** Returns the redirect for a right passphrase. */
-  approve(q) {
-    this.#checkRequest(q);
-    const now = this.now();
-    // One limit for everyone: a proxy hides who is asking.
-    this.#attempts = this.#attempts.filter((at) => now - at < 60_000);
-    if (this.#attempts.length >= MAX_ATTEMPTS_PER_MINUTE) {
-      throw new OAuthError(429, "slow_down", "Too many tries. Wait a minute.");
+  /** Keeps an approved client, making room by dropping the oldest one without a grant. */
+  #keep(id, client) {
+    this.#pending.delete(id);
+    const inUse = new Set(Object.values(this.state.refresh).map((grant) => grant.client));
+    const unused = Object.keys(this.state.clients).filter((other) => other !== id && !inUse.has(other));
+    while (Object.keys(this.state.clients).length >= MAX_CLIENTS && unused.length) {
+      delete this.state.clients[unused.shift()];
     }
-    this.#attempts.push(now);
+    this.state.clients[id] = client;
+    this.#save();
+  }
+
+  /** Returns the redirect for a right passphrase. */
+  approve(q, source) {
+    const client = this.#checkRequest(q);
+    const now = this.now();
+    if (!this.#attempts.take(source, now)) throw new OAuthError(429, "slow_down", "Too many tries. Wait a minute.");
     const { hash } = hashPassphrase(String(q.passphrase ?? ""), this.passphrase.salt);
     if (!sameText(hash, this.passphrase.hash)) throw new OAuthError(401, "access_denied", "That passphrase is not right.");
-    this.#attempts = [];
+    this.#attempts.forget(source);
+    this.#keep(q.client_id, client);
     const code = token();
     this.#codes.set(sha256(code), {
       client: q.client_id,
@@ -163,13 +204,15 @@ ${error ? `<p role="alert"><b>${escapeHtml(error)}</b></p>` : ""}
     return redirect.href;
   }
 
-  #issue(client, refreshToken) {
-    const access = token();
-    this.state.access[sha256(access)] = { client, expires: this.now() + ACCESS_MS };
-    const refresh = refreshToken ?? token();
-    this.state.refresh[sha256(refresh)] = { client, expires: this.now() + REFRESH_MS };
+  /** `until` is when the owner has to enter the passphrase again. */
+  #issue(client, until = this.now() + REFRESH_MS) {
+    const [access, refresh] = [token(), token()];
+    const expires = Math.min(this.now() + ACCESS_MS, until);
+    this.state.access[sha256(access)] = { client, expires };
+    this.state.refresh[sha256(refresh)] = { client, expires: until, until };
     this.#save();
-    return { access_token: access, token_type: "Bearer", expires_in: ACCESS_MS / 1000, refresh_token: refresh, scope: "chat" };
+    const expires_in = Math.floor((expires - this.now()) / 1000);
+    return { access_token: access, token_type: "Bearer", expires_in, refresh_token: refresh, scope: "chat" };
   }
 
   exchange(body) {
@@ -184,10 +227,10 @@ ${error ? `<p role="alert"><b>${escapeHtml(error)}</b></p>` : ""}
       return this.#issue(grant.client);
     }
     if (body.grant_type === "refresh_token") {
-      const refresh = String(body.refresh_token ?? "");
-      const grant = this.state.refresh[sha256(refresh)];
+      const grant = this.state.refresh[sha256(String(body.refresh_token ?? ""))];
       if (!grant || grant.expires <= this.now() || grant.client !== body.client_id) throw invalid("the refresh token is unknown or expired");
-      return this.#issue(grant.client, refresh);
+      grant.expires = Math.min(grant.expires, this.now() + REFRESH_GRACE_MS);
+      return this.#issue(grant.client, grant.until);
     }
     throw new OAuthError(400, "unsupported_grant_type", "use authorization_code or refresh_token");
   }

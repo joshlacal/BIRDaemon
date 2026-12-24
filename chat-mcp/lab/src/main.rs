@@ -67,6 +67,9 @@ const HTTP_ATTEMPTS: usize = 6;
 /// The test server forgets a registered identity after five minutes, and it can't look a
 /// made-up account up anywhere else.
 const IDENTITY_REFRESH: Duration = Duration::from_secs(60);
+/// How long a lab told to stop while starting may take to finish starting first.
+/// `lab.mjs` waits longer than this before it kills the process.
+const FINISH_START: Duration = Duration::from_secs(75);
 
 #[derive(Deserialize)]
 struct Request {
@@ -121,9 +124,16 @@ impl Device {
         self.run(|c| c.sync().map(drop)).await
     }
 
+    /// Everyone in `cid`; an error if this account is not.
+    async fn members(&self, cid: &str) -> Result<Vec<String>> {
+        let id = cid.to_owned();
+        self.run(move |c| c.list_members(&id))
+            .await
+            .with_context(|| format!("{} is not in conversation {cid}", self.name))
+    }
+
     async fn has_members(&self, cid: &str, want: &BTreeSet<&str>) -> bool {
-        let cid = cid.to_owned();
-        self.run(move |c| c.list_members(&cid))
+        self.members(cid)
             .await
             .is_ok_and(|got| got.iter().map(String::as_str).collect::<BTreeSet<_>>() == *want)
     }
@@ -363,11 +373,7 @@ impl Lab {
 
     /// The other accounts in `cid`, as `sender` sees it.
     async fn recipients(&self, sender: &Device, cid: &str) -> Result<Vec<&Device>> {
-        let id = cid.to_owned();
-        let members = sender
-            .run(move |c| c.list_members(&id))
-            .await
-            .with_context(|| format!("{} is not in conversation {cid}", sender.name))?;
+        let members = sender.members(cid).await?;
         Ok(self
             .devices
             .iter()
@@ -457,6 +463,8 @@ impl Lab {
     ) -> Result<Value> {
         let device = self.device(account.unwrap_or("alice"))?;
         device.sync().await?;
+        // Without this, a conversation the account is not in reads as an empty one.
+        device.members(cid).await?;
         let rows = device.messages(cid).await?;
         let skip = rows.len().saturating_sub(limit.unwrap_or(50).clamp(1, 100));
         let messages: Vec<Value> = rows[skip..]
@@ -672,15 +680,15 @@ fn emit(value: &Value) -> Result<()> {
     Ok(())
 }
 
-async fn serve() -> Result<()> {
-    let lab = Lab::start().await?;
+/// Serves until stdin closes.
+async fn serve(lab: &Lab) -> Result<()> {
     emit(&json!({
         "ready": true,
         "accounts": ACCOUNTS.map(|(name, did)| json!({ "name": name, "did": did })),
         "scenarios": SCENARIOS,
     }))?;
     tokio::select! {
-        outcome = answer_requests(&lab) => outcome,
+        outcome = answer_requests(lab) => outcome,
         never = lab.keep_identities() => never,
     }
 }
@@ -703,7 +711,7 @@ async fn answer_requests(lab: &Lab) -> Result<()> {
     Ok(())
 }
 
-/// Serves until stdin closes or a signal arrives. Either way the lab is dropped,
+/// Runs until stdin closes or a signal arrives. Either way the lab is dropped,
 /// which stops its server and drops its database, even in the middle of a request.
 async fn run() -> Result<()> {
     use tokio::signal::unix::{SignalKind, signal};
@@ -711,10 +719,26 @@ async fn run() -> Result<()> {
         signal(SignalKind::terminate())?,
         signal(SignalKind::interrupt())?,
     );
+    let stop = async {
+        tokio::select! {
+            _ = terminate.recv() => {}
+            _ = interrupt.recv() => {}
+        }
+    };
+    tokio::pin!(stop);
+    let start = Lab::start();
+    tokio::pin!(start);
+    let lab = tokio::select! {
+        lab = &mut start => lab?,
+        () = &mut stop => {
+            // A half-started server and its database would be left behind, so finish first.
+            let _ = tokio::time::timeout(FINISH_START, start).await;
+            return Ok(());
+        }
+    };
     tokio::select! {
-        outcome = serve() => outcome,
-        _ = terminate.recv() => Ok(()),
-        _ = interrupt.recv() => Ok(()),
+        outcome = serve(&lab) => outcome,
+        () = stop => Ok(()),
     }
 }
 

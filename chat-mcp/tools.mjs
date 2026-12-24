@@ -32,7 +32,7 @@ export const TOOLS = [
   {
     name: "send_message",
     description:
-      "Send an end-to-end encrypted message. In the lab, give account and either conversation_id or to (a new conversation); it returns once every other member's device decrypted it. In a BIRDaemon conversation it answers the waiting message.",
+      "Send an end-to-end encrypted message. In the lab, give account and either conversation_id or to (a new conversation); it returns once every other member's device decrypted it. In a BIRDaemon conversation it answers the oldest waiting message and says which that was.",
     inputSchema: {
       type: "object",
       properties: {
@@ -79,6 +79,7 @@ function problem(schema, value, at) {
       : `${at} must be a whole number from ${schema.minimum} to ${schema.maximum}`;
   }
   if (typeof value !== "string") return `${at} must be text`;
+  if (!value.isWellFormed()) return `${at} holds half of a broken character`;
   if (schema.enum && !schema.enum.includes(value)) return `${at} must be one of ${schema.enum.join(", ")}`;
   if (value.length < (schema.minLength ?? 0) || value.length > (schema.maxLength ?? Infinity)) return `${at} has the wrong length`;
   return null;

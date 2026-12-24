@@ -22,5 +22,5 @@ test("the real lab passes every scenario and holds a conversation", { skip: !pro
   await callTool({ lab }, "send_message", { account: "bob", conversation_id, text: "Yes, I can" });
   const { messages } = await callTool({ lab }, "read_messages", { conversation_id, account: "alice" });
   assert.deepEqual(messages.map(({ from, text }) => [from, text]), [["alice", "Can you read this?"], ["bob", "Yes, I can"]]);
-  await assert.rejects(callTool({ lab }, "read_messages", { conversation_id, account: "carol" }));
+  await assert.rejects(callTool({ lab }, "read_messages", { conversation_id, account: "carol" }), /carol is not in conversation/);
 });

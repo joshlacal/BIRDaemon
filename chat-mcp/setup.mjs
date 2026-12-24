@@ -30,7 +30,5 @@ prompt.once("line", (passphrase) => {
   if (publicBaseUrl) config.publicBaseUrl = new URL(publicBaseUrl).origin;
   fs.writeFileSync(`${file}.tmp`, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 });
   fs.renameSync(`${file}.tmp`, file);
-  // A new passphrase signs out everything connected with the old one.
-  fs.rmSync(path.join(directory, "state.json"), { force: true });
-  console.log(`Saved to ${file}`);
+  console.log(`Saved to ${file}. If the server is running, restart it: that disconnects every client.`);
 });
