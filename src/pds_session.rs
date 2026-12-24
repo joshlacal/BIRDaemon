@@ -381,6 +381,15 @@ mod tests {
         assert_eq!(created[0]["repo"], DID);
         assert_eq!(created[0]["collection"], "blue.catbird.chat.declaration");
         assert_eq!(created[0]["rkey"], "self");
+        assert_eq!(
+            created[0]["record"]["$type"],
+            "blue.catbird.chat.declaration"
+        );
+        assert_eq!(created[0]["record"]["protocolVersion"], "2");
+        assert!(created[0]["record"]["createdAt"]
+            .as_str()
+            .unwrap()
+            .ends_with('Z'));
         assert_eq!(created[0]["record"]["allowIncoming"], "all");
         assert_eq!(
             created[0]["record"]["deliveryService"],

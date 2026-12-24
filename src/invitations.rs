@@ -1,5 +1,11 @@
 //! Accept group invitations sent by the accounts a profile lists.
 
+use std::{
+    collections::HashMap,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+
 use crate::{replies, BirdOrchestrator};
 
 /// Whether `did` holds a pending group invitation sent by a listed account.
@@ -25,55 +31,117 @@ pub(crate) fn invited_by_listed_account(
         })
 }
 
-/// Accept every pending invitation from a listed account in the synced inventory.
-/// The caller holds the sync lock. An accepted Welcome is stored durably and joined
-/// by `replies::resume_accepted_welcomes`, once a member's device has produced it.
-pub(crate) async fn accept_listed(orch: &BirdOrchestrator, did: &str, allowed: &[String]) {
-    if allowed.is_empty() {
-        return;
+/// The accounts a profile lists, and the invitations that could not be accepted yet.
+pub(crate) struct Invitations {
+    allowed: Vec<String>,
+    retries: Mutex<HashMap<String, Retry>>,
+}
+
+struct Retry {
+    failures: u32,
+    at: Instant,
+}
+
+impl Invitations {
+    pub(crate) fn new(allowed: Vec<String>) -> Self {
+        Self {
+            allowed,
+            retries: Mutex::default(),
+        }
     }
-    let invited: Vec<String> = orch
-        .conversations()
-        .lock()
-        .await
-        .iter()
-        .filter(|(_, room)| {
-            room.canonical_state
-                .as_ref()
-                .is_some_and(|state| invited_by_listed_account(state, did, allowed))
-        })
-        .map(|(id, _)| id.clone())
-        .collect();
-    for id in invited {
-        let result = async {
-            // The inventory is a retained snapshot, so check the inviter again.
-            let state = orch.api_client().current_conversation_state(&id).await?;
-            if !invited_by_listed_account(&state, did, allowed) {
-                return Ok::<bool, anyhow::Error>(false);
-            }
-            replies::EXPLICIT_ACCEPT
-                .scope(
-                    (orch.storage().clone(), id.clone()),
-                    orch.accept_conversation(&id),
-                )
-                .await?;
-            Ok(true)
+
+    pub(crate) fn enabled(&self) -> bool {
+        !self.allowed.is_empty()
+    }
+
+    fn due(&self, room: &str, now: Instant) -> bool {
+        self.retries
+            .lock()
+            .unwrap()
+            .get(room)
+            .is_none_or(|retry| retry.at <= now)
+    }
+
+    /// Wait a minute after the first failure, doubling up to an hour.
+    fn failed(&self, room: &str, now: Instant) {
+        let mut retries = self.retries.lock().unwrap();
+        let failures = retries.get(room).map_or(0, |retry| retry.failures);
+        let delay = Duration::from_secs((60 << failures.min(6)).min(3600));
+        retries.insert(
+            room.to_owned(),
+            Retry {
+                failures: failures + 1,
+                at: now + delay,
+            },
+        );
+    }
+
+    /// Accept every pending invitation from a listed account in the synced inventory.
+    /// The caller holds the sync lock. An acceptance is stored durably, and
+    /// `replies::sync_accepted` joins the room once a member's device lets this one in.
+    pub(crate) async fn accept_listed(&self, orch: &BirdOrchestrator, did: &str) {
+        if !self.enabled() {
+            return;
         }
-        .await;
-        match result {
-            Ok(true) => {
-                tracing::info!(conversation_id=%id,"Invitation from a listed account accepted")
+        let invited: Vec<String> = orch
+            .conversations()
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, room)| {
+                room.canonical_state
+                    .as_ref()
+                    .is_some_and(|state| invited_by_listed_account(state, did, &self.allowed))
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        self.retries
+            .lock()
+            .unwrap()
+            .retain(|room, _| invited.contains(room));
+        for id in invited {
+            if !self.due(&id, Instant::now()) {
+                continue;
             }
-            Ok(false) => {}
-            Err(error) => tracing::warn!(conversation_id=%id,%error,"Invitation not accepted yet"),
+            match self.accept(orch, did, &id).await {
+                Ok(true) => {
+                    self.retries.lock().unwrap().remove(&id);
+                    tracing::info!(conversation_id=%id,"Invitation from a listed account accepted");
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    self.failed(&id, Instant::now());
+                    tracing::warn!(conversation_id=%id,%error,"Invitation not accepted yet");
+                }
+            }
         }
+    }
+
+    async fn accept(&self, orch: &BirdOrchestrator, did: &str, id: &str) -> anyhow::Result<bool> {
+        // The inventory is a retained snapshot, so check the inviter again.
+        let state = orch.api_client().current_conversation_state(id).await?;
+        if !invited_by_listed_account(&state, did, &self.allowed) {
+            return Ok(false);
+        }
+        replies::EXPLICIT_ACCEPT
+            .scope(
+                replies::ExplicitAccept {
+                    storage: orch.storage().clone(),
+                    room: id.to_owned(),
+                    inviters: Some(self.allowed.clone()),
+                },
+                orch.accept_conversation(id),
+            )
+            .await?;
+        Ok(true)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::invited_by_listed_account;
+    use super::{invited_by_listed_account, Invitations};
     use serde_json::{json, Value};
+    use std::time::{Duration, Instant};
 
     const BOT: &str = "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb";
     const INVITER: &str = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
@@ -120,5 +188,20 @@ mod tests {
             BOT,
             &[INVITER]
         ));
+    }
+
+    #[test]
+    fn failed_acceptances_wait_longer_each_time() {
+        let invitations = Invitations::new(vec![INVITER.into()]);
+        let mut now = Instant::now();
+        assert!(invitations.due("room", now));
+        for minutes in [1, 2, 4, 8, 16, 32, 60, 60] {
+            invitations.failed("room", now);
+            let due = now + Duration::from_secs(minutes * 60);
+            assert!(!invitations.due("room", due - Duration::from_secs(1)));
+            assert!(invitations.due("room", due));
+            assert!(invitations.due("another room", now));
+            now = due;
+        }
     }
 }

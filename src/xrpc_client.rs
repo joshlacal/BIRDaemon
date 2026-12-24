@@ -111,6 +111,18 @@ struct CallAuthority {
     snapshot: AuthoritySnapshot,
 }
 
+/// Whether the delivery service turned an acceptance down for good, so no Welcome will come.
+fn refuses_acceptance(status: u16, body: &[u8]) -> bool {
+    let code = serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|value| value["error"].as_str().map(str::to_owned));
+    (400..500).contains(&status)
+        && !catbird_mls::orchestrator::canonical_transport::is_transient_wire_failure(
+            status,
+            code.as_deref(),
+        )
+}
+
 impl BirdApiClient {
     pub fn new(
         pds_endpoint: String,
@@ -393,6 +405,16 @@ impl BirdApiClient {
         recovery: Option<&str>,
     ) -> Result<Vec<u8>> {
         self.get_conversations(100, None).await?;
+        self.pending_welcome_in_synced_inventory(conversation_id, recovery)
+            .await
+    }
+
+    /// Look for a Welcome in the inventory the last sync read, without reading another.
+    pub(crate) async fn pending_welcome_in_synced_inventory(
+        &self,
+        conversation_id: &str,
+        recovery: Option<&str>,
+    ) -> Result<Vec<u8>> {
         let call = self.authority_for_call()?;
         self.fetch_pending_welcome(&call, conversation_id, recovery)
             .await
@@ -1172,14 +1194,24 @@ impl MLSAPIClient for BirdApiClient {
     async fn submit_prepared_request(&self, request: PreparedRequest) -> Result<GatewayResponse> {
         let call = self.authority_for_call()?;
         validate_prepared_request_scope(&request, &call.snapshot)?;
+        let mut accepting = None;
         if request.operation == CanonicalOperation::AcceptConversation {
-            if let Ok((db, room)) = crate::replies::EXPLICIT_ACCEPT.try_with(Clone::clone) {
+            if let Ok(accept) = crate::replies::EXPLICIT_ACCEPT.try_with(Clone::clone) {
                 let value: serde_json::Value =
                     serde_json::from_slice(request.body.as_deref().unwrap_or_default())
                         .map_err(|e| OrchestratorError::Serialization(e.to_string()))?;
                 let body = &value["signedRequest"]["body"];
+                // The invitation can be replaced between the check and this request.
+                let inviter = body["invitationProvenance"]["invitedByDid"].as_str();
+                if accept.inviters.as_ref().is_some_and(|allowed| {
+                    !inviter.is_some_and(|did| allowed.iter().any(|allowed| allowed == did))
+                }) {
+                    return Err(OrchestratorError::InvalidInput(
+                        "invitation no longer comes from a listed account".into(),
+                    ));
+                }
                 if let Some(id) = body["recoveryRequestId"].as_str() {
-                    if body["prior"]["conversationId"] != room
+                    if body["prior"]["conversationId"] != accept.room
                         || uuid::Uuid::parse_str(id)
                             .ok()
                             .is_none_or(|id| id.get_version_num() != 4)
@@ -1214,8 +1246,17 @@ impl MLSAPIClient for BirdApiClient {
                         .ok_or_else(|| {
                             OrchestratorError::InvalidInput("missing accepted version".into())
                         })?;
-                    db.retain_accepted_welcome(&room, id, &hex::encode(group), generation, version)
+                    accept
+                        .storage
+                        .retain_accepted_welcome(
+                            &accept.room,
+                            id,
+                            &hex::encode(group),
+                            generation,
+                            version,
+                        )
                         .map_err(|e| OrchestratorError::Api(e.to_string()))?;
+                    accepting = Some((accept, id.to_owned()));
                 }
             }
         }
@@ -1275,6 +1316,14 @@ impl MLSAPIClient for BirdApiClient {
                     .is_some_and(|code| matches!(code.as_str(), "StaleCoordinates" | "StaleSend"))
             {
                 db.clear_refused(&id, &bytes)
+                    .map_err(|e| OrchestratorError::Api(e.to_string()))?;
+            }
+        }
+        if let Some((accept, recovery)) = accepting {
+            if refuses_acceptance(response.status, &response.body) {
+                accept
+                    .storage
+                    .finish_welcome(&accept.room, &recovery)
                     .map_err(|e| OrchestratorError::Api(e.to_string()))?;
             }
         }

@@ -11,7 +11,7 @@ use tokio::sync::{mpsc, watch, Mutex, Notify};
 use tokio_tungstenite::{connect_async, tungstenite::Message as Frame};
 use url::Url;
 
-use crate::{chat::subscribe_events::SubscribeEvents, BirdOrchestrator};
+use crate::{chat::subscribe_events::SubscribeEvents, invitations::Invitations, BirdOrchestrator};
 
 pub(crate) fn subscription_url(endpoint: &str, ticket: &str, cursor: &str) -> Result<Url> {
     let mut url = Url::parse(endpoint)?;
@@ -36,12 +36,17 @@ fn encode_subscription_bytes(value: &mut petrel_core::Value) {
     }
 }
 
+fn event_type(event: &str) -> Option<String> {
+    let event: serde_json::Value = serde_json::from_str(event).ok()?;
+    event["payload"]["$type"].as_str().map(str::to_owned)
+}
+
 pub struct MlsWebSocket {
     orchestrator: Arc<BirdOrchestrator>,
     reconnect: Arc<Notify>,
     did: String,
     sync: Arc<Mutex<()>>,
-    accept_invitations_from: Vec<String>,
+    invitations: Arc<Invitations>,
 }
 
 impl MlsWebSocket {
@@ -49,13 +54,13 @@ impl MlsWebSocket {
         orchestrator: Arc<BirdOrchestrator>,
         did: String,
         sync: Arc<Mutex<()>>,
-        accept_invitations_from: Vec<String>,
+        invitations: Arc<Invitations>,
     ) -> Self {
         Self {
             orchestrator,
             did,
             sync,
-            accept_invitations_from,
+            invitations,
             reconnect: Arc::new(Notify::new()),
         }
     }
@@ -80,6 +85,7 @@ impl MlsWebSocket {
                 }
                 tokio::select! {
                     _ = shutdown.changed() => break,
+                    _ = self.reconnect.notified() => {}
                     _ = tokio::time::sleep(backoff) => {}
                 }
                 backoff = (backoff * 2).min(Duration::from_secs(120));
@@ -88,9 +94,65 @@ impl MlsWebSocket {
         rx
     }
 
+    /// Read messages by polling until this device is in every room it accepted.
+    ///
+    /// The subscription's inventory sync fails while an accepted room has not let this
+    /// device in, and each attempt spends one of the eight inventory reads the delivery
+    /// service allows per 15 minutes. One read after 20 seconds catches a member who is
+    /// online; after that the periodic sync looks, and `reconnect` ends the wait.
+    async fn wait_for_welcomes(&self, tx: &mpsc::Sender<()>) -> Result<()> {
+        let mut pause = Duration::from_secs(20);
+        {
+            let _guard = self.sync.lock().await;
+            if self.orchestrator.storage().accepted_welcomes()?.is_empty() {
+                return Ok(());
+            }
+            if self.waiting().await? {
+                self.poll(tx).await?;
+            } else if !crate::replies::sync_accepted(&self.orchestrator, &self.did).await? {
+                return Ok(());
+            }
+        }
+        tracing::info!("Waiting for a member to let this device in; polling other conversations");
+        let mut look = true;
+        loop {
+            tokio::select! {
+                _ = self.reconnect.notified() => {}
+                _ = tokio::time::sleep(pause) => {}
+            }
+            let _guard = self.sync.lock().await;
+            if !self.waiting().await? {
+                return Ok(());
+            }
+            if std::mem::take(&mut look) {
+                pause = Duration::from_secs(30);
+                match crate::replies::sync_accepted(&self.orchestrator, &self.did).await {
+                    Ok(false) => return Ok(()),
+                    Ok(true) => {}
+                    Err(error) => tracing::warn!(%error, "Accepted Welcome deferred"),
+                }
+            }
+            self.poll(tx).await?;
+        }
+    }
+
+    async fn waiting(&self) -> Result<bool> {
+        Ok(
+            !crate::replies::waiting_rooms(&self.orchestrator, &self.did)
+                .await?
+                .is_empty(),
+        )
+    }
+
+    async fn poll(&self, tx: &mpsc::Sender<()>) -> Result<()> {
+        crate::replies::catch_up(&self.orchestrator, &self.did).await?;
+        let _ = tx.try_send(());
+        Ok(())
+    }
+
     async fn stream(&self, tx: &mpsc::Sender<()>) -> Result<()> {
+        self.wait_for_welcomes(tx).await?;
         let guard = self.sync.lock().await;
-        crate::replies::resume_accepted_welcomes(&self.orchestrator, &self.did).await?;
         let ticket = self.orchestrator.prepare_subscription().await?;
         self.orchestrator
             .initialize_subscription_cursor(&ticket)
@@ -105,6 +167,9 @@ impl MlsWebSocket {
         drop(guard);
         let _ = tx.try_send(());
         tracing::info!("WebSocket connected");
+        // Set once an event was read without being applied. The saved cursor then trails
+        // this connection, so a new one has to start before events can be applied again.
+        let mut behind = false;
         loop {
             let frame = tokio::select! {
                 _ = self.reconnect.notified() => return Ok(()),
@@ -123,15 +188,33 @@ impl MlsWebSocket {
                     encode_subscription_bytes(&mut value);
                     let event = serde_json::to_string(&value)?;
                     let _guard = self.sync.lock().await;
+                    if self.waiting().await? {
+                        // Applying an event would fail here, for the reason given on
+                        // `wait_for_welcomes`. Messages are still read; only a Welcome
+                        // is worth an inventory read.
+                        behind = true;
+                        if event_type(&event).as_deref()
+                            == Some("blue.catbird.chat.defs#welcomeAvailableEvent")
+                        {
+                            match crate::replies::sync_accepted(&self.orchestrator, &self.did).await
+                            {
+                                Ok(false) => return Ok(()),
+                                Ok(true) => {}
+                                Err(error) => tracing::warn!(%error, "Accepted Welcome deferred"),
+                            }
+                        }
+                        self.poll(tx).await?;
+                        continue;
+                    }
+                    if behind {
+                        return Ok(());
+                    }
                     let outcome = self.orchestrator.apply_subscription_frame(&event).await?;
                     if let SubscriptionDispatchOutcome::OtherEvent { event_type, .. } = &outcome {
                         // This event has just refreshed the inventory.
-                        crate::invitations::accept_listed(
-                            &self.orchestrator,
-                            &self.did,
-                            &self.accept_invitations_from,
-                        )
-                        .await;
+                        self.invitations
+                            .accept_listed(&self.orchestrator, &self.did)
+                            .await;
                         if event_type == "blue.catbird.chat.defs#welcomeAvailableEvent" {
                             crate::replies::resume_accepted_welcomes(&self.orchestrator, &self.did)
                                 .await?;
@@ -145,5 +228,18 @@ impl MlsWebSocket {
                 _ => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn event_type_comes_from_the_payload() {
+        let envelope = r##"{"$type":"blue.catbird.chat.subscribeEvents#eventEnvelope","cursor":"2","payload":{"$type":"blue.catbird.chat.defs#welcomeAvailableEvent"}}"##;
+        assert_eq!(
+            super::event_type(envelope).as_deref(),
+            Some("blue.catbird.chat.defs#welcomeAvailableEvent")
+        );
+        assert_eq!(super::event_type(r##"{"$type":"x#typingEvent"}"##), None);
     }
 }

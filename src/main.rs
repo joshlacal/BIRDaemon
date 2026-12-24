@@ -231,7 +231,11 @@ async fn main() -> anyhow::Result<()> {
             if let Some(conversation_id) = invitation {
                 let accepted = replies::EXPLICIT_ACCEPT
                     .scope(
-                        (orchestrator.storage().clone(), conversation_id.to_owned()),
+                        replies::ExplicitAccept {
+                            storage: orchestrator.storage().clone(),
+                            room: conversation_id.to_owned(),
+                            inviters: None,
+                        },
                         orchestrator.accept_conversation(conversation_id),
                     )
                     .await?;
@@ -276,9 +280,13 @@ async fn main() -> anyhow::Result<()> {
             if !config.accept_invitations_from.is_empty() {
                 // The delivery service refuses invitations to an account that has not
                 // declared encrypted chat, so none could arrive without this record.
-                api_client
+                // Rooms the account is already in work without it, so a failure is not fatal.
+                if let Err(error) = api_client
                     .ensure_chat_declaration_published(&config.chat_delivery_service)
-                    .await?;
+                    .await
+                {
+                    tracing::warn!(%error, "Chat declaration not published; restart to try again");
+                }
             }
             tracing::info!("Clean-chat authority established; starting BIRD bot loop");
             let llm = crate::bridge_client::BridgeClient::new("http://127.0.0.1:8789");

@@ -5,34 +5,143 @@ use catbird_mls::orchestrator::{
     canonical_transport::{CanonicalOperation, PreparedRequest},
     MlsCryptoContext,
 };
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
+/// An acceptance this process decided on, checked again as the signed request leaves.
+#[derive(Clone)]
+pub(crate) struct ExplicitAccept {
+    pub storage: Arc<SqliteStorage>,
+    pub room: String,
+    /// Accounts whose invitation may be accepted; `None` when the operator named the room.
+    pub inviters: Option<Vec<String>>,
+}
 tokio::task_local! {
-    pub(crate) static EXPLICIT_ACCEPT: (Arc<SqliteStorage>, String);
+    pub(crate) static EXPLICIT_ACCEPT: ExplicitAccept;
 }
 tokio::task_local! {
     pub(crate) static REPLY: (Arc<SqliteStorage>, String, String);
 }
 
+/// Where an accepted room stands in the last synced inventory.
+#[derive(Debug, PartialEq)]
+enum Standing {
+    /// Accepted, but no member's device has let this one in yet.
+    Waiting,
+    /// This device is in the room's current group.
+    Joined,
+    /// The room closed or this account left it, so no Welcome will come.
+    Ended,
+}
+
+fn standing(
+    state: &crate::chat::defs::ConversationState,
+    did: &str,
+    device: &str,
+    holds_group: impl FnOnce(&[u8]) -> bool,
+) -> Standing {
+    let member = state.participants.iter().any(|participant| {
+        participant.user_did.as_str() == did
+            && matches!(participant.status.as_str(), "active" | "pending")
+    });
+    if state.coordinates.lifecycle.as_str() != "active" || !member {
+        return Standing::Ended;
+    }
+    let listed = state.leaves.iter().any(|leaf| {
+        leaf.user_did.as_str() == did
+            && leaf.device_id.as_str() == device
+            && leaf.device_status.as_str() == "active"
+    });
+    if listed && holds_group(&state.coordinates.group_id.0) {
+        Standing::Joined
+    } else {
+        Standing::Waiting
+    }
+}
+
+/// Accepted rooms and their recovery IDs. Rooms outside the synced inventory have no standing.
+async fn accepted_rooms(
+    orch: &BirdOrchestrator,
+    did: &str,
+) -> Result<Vec<(String, String, Option<Standing>)>> {
+    let accepted = orch.storage().accepted_welcomes()?;
+    if accepted.is_empty() {
+        return Ok(Vec::new());
+    }
+    let device = orch
+        .credentials()
+        .get_admitted_device_tuple(did)?
+        .context("admitted device is missing")?
+        .device_uuid;
+    let rooms = orch.conversations().lock().await;
+    Ok(accepted
+        .into_iter()
+        .map(|(room, recovery)| {
+            let standing = rooms
+                .get(&room)
+                .and_then(|view| view.canonical_state.as_ref())
+                .map(|state| {
+                    standing(state, did, &device, |group| {
+                        orch.mls_context().group_exists(group.to_vec())
+                            && orch
+                                .mls_context()
+                                .group_is_active(group.to_vec())
+                                .unwrap_or(false)
+                    })
+                });
+            (room, recovery, standing)
+        })
+        .collect())
+}
+
+/// Accepted rooms this device is not in yet. The subscription's own inventory sync fails
+/// while there is one, so callers must not start or apply it until this is empty.
+pub(crate) async fn waiting_rooms(orch: &BirdOrchestrator, did: &str) -> Result<HashSet<String>> {
+    Ok(accepted_rooms(orch, did)
+        .await?
+        .into_iter()
+        .filter(|(_, _, standing)| *standing == Some(Standing::Waiting))
+        .map(|(room, _, _)| room)
+        .collect())
+}
+
+/// Settle accepted invitations against the inventory that `sync_with_server` has just read.
+/// The delivery service allows eight inventory reads per 15 minutes, so this makes none
+/// unless a Welcome is there to join with. Sync joins most rooms by itself; what is left
+/// here is to record that, or to join from the exact Welcome this device asked for.
 pub(crate) async fn resume_accepted_welcomes(orch: &BirdOrchestrator, did: &str) -> Result<()> {
-    for (room, recovery) in orch.storage().accepted_welcomes()? {
+    for (room, recovery, standing) in accepted_rooms(orch, did).await? {
         let result = async {
-            match orch
-                .api_client()
-                .pending_welcome_for_invitation(&room, Some(&recovery))
-                .await
-            {
-                Ok(bytes) => {
-                    orch.join_or_rejoin_from_available_welcome(&room, bytes)
-                        .await?;
+            match standing {
+                Some(Standing::Ended) => {
+                    orch.storage().finish_welcome(&room, &recovery)?;
+                    tracing::info!(conversation_id=%room,"Accepted conversation has ended");
+                }
+                Some(Standing::Joined) => {
                     crate::initialize_joined_coordinates(orch, orch.credentials(), did).await?;
                     orch.storage().finish_welcome(&room, &recovery)?;
+                    tracing::info!(conversation_id=%room,"Joined accepted conversation");
                 }
-                Err(catbird_mls::orchestrator::error::OrchestratorError::ServerError {
-                    status: 404,
-                    ..
-                }) => {}
-                Err(error) => return Err(error.into()),
+                Some(Standing::Waiting) | None => {
+                    match orch
+                        .api_client()
+                        .pending_welcome_in_synced_inventory(&room, Some(&recovery))
+                        .await
+                    {
+                        Ok(bytes) => {
+                            orch.join_or_rejoin_from_available_welcome(&room, bytes)
+                                .await?;
+                            crate::initialize_joined_coordinates(orch, orch.credentials(), did)
+                                .await?;
+                            orch.storage().finish_welcome(&room, &recovery)?;
+                            tracing::info!(conversation_id=%room,"Joined accepted conversation");
+                        }
+                        Err(catbird_mls::orchestrator::error::OrchestratorError::ServerError {
+                            status: 404,
+                            ..
+                        }) => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                }
             }
             Ok::<(), anyhow::Error>(())
         }
@@ -44,10 +153,22 @@ pub(crate) async fn resume_accepted_welcomes(orch: &BirdOrchestrator, did: &str)
     Ok(())
 }
 
+/// One inventory read that lets this device into every accepted room whose Welcome is
+/// ready. Returns whether any is still waiting.
+pub(crate) async fn sync_accepted(orch: &BirdOrchestrator, did: &str) -> Result<bool> {
+    orch.sync_with_server(false).await?;
+    resume_accepted_welcomes(orch, did).await?;
+    Ok(!waiting_rooms(orch, did).await?.is_empty())
+}
+
 pub(crate) async fn catch_up(orch: &BirdOrchestrator, did: &str) -> Result<()> {
     crate::initialize_joined_coordinates(orch, orch.credentials(), did).await?;
+    let waiting = waiting_rooms(orch, did).await?;
     let rooms = orch.conversations().lock().await.clone();
     for (id, room) in rooms {
+        if waiting.contains(&id) {
+            continue;
+        }
         let Some(state) = room.canonical_state else {
             continue;
         };
@@ -146,4 +267,56 @@ pub(crate) async fn replay(orch: &BirdOrchestrator, room: &str, bytes: Vec<u8>) 
         "signed reply is awaiting its verified echo"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod standing_tests {
+    use super::{standing, Standing};
+    use serde_json::{json, Value};
+
+    const DID: &str = "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb";
+    const DEVICE: &str = "44444444-4444-4444-9444-444444444444";
+
+    fn check(holds_group: bool, change: impl FnOnce(&mut Value)) -> Standing {
+        let mut value: Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/canonical-conversation-state.json"
+        ))
+        .unwrap();
+        value["participants"][1]["status"] = json!("active");
+        change(&mut value);
+        standing(&serde_json::from_value(value).unwrap(), DID, DEVICE, |_| {
+            holds_group
+        })
+    }
+
+    fn let_in(value: &mut Value) {
+        let mut leaf = value["leaves"][0].clone();
+        leaf["userDid"] = json!(DID);
+        leaf["deviceId"] = json!(DEVICE);
+        value["leaves"].as_array_mut().unwrap().push(leaf);
+    }
+
+    #[test]
+    fn accepted_room_waits_until_this_device_is_in_its_group() {
+        assert_eq!(check(false, |_| {}), Standing::Waiting);
+        assert_eq!(check(true, |_| {}), Standing::Waiting);
+        assert_eq!(check(false, let_in), Standing::Waiting);
+        assert_eq!(check(true, let_in), Standing::Joined);
+    }
+
+    #[test]
+    fn closed_or_left_room_no_longer_waits() {
+        assert_eq!(
+            check(false, |value| value["coordinates"]["lifecycle"] =
+                json!("closed")),
+            Standing::Ended
+        );
+        assert_eq!(
+            check(true, |value| {
+                let_in(value);
+                value["participants"].as_array_mut().unwrap().pop();
+            }),
+            Standing::Ended
+        );
+    }
 }
