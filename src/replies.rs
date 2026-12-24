@@ -185,7 +185,14 @@ pub(crate) async fn resume_accepted_welcomes(orch: &BirdOrchestrator, did: &str)
                                     tracing::info!(conversation_id=%room,"Accepted conversation has ended");
                                     return Ok(());
                                 }
-                                Standing::Invited => return Ok(()),
+                                Standing::Invited => {
+                                    // Invited anew after the server confirmed the earlier
+                                    // acceptance, so that one no longer brings a Welcome.
+                                    if orch.storage().access(&recovery).is_some() {
+                                        orch.storage().finish_welcome(&room, &recovery)?;
+                                    }
+                                    return Ok(());
+                                }
                                 _ => orch.storage().set_access(&recovery, Access::Open),
                             }
                         }

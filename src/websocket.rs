@@ -163,8 +163,11 @@ impl MlsWebSocket {
         let endpoint = subscription_url(&ticket.endpoint, &ticket.ticket, &ticket.event_cursor)?;
 
         // The URL contains a one-use credential. Keep it out of errors and logs.
-        let (mut socket, _) = connect_async(endpoint.as_str())
+        // The sync lock is held here, so a connection that never answers must not wait long.
+        let connecting = connect_async(endpoint.as_str());
+        let (mut socket, _) = tokio::time::timeout(Duration::from_secs(30), connecting)
             .await
+            .map_err(|_| anyhow::anyhow!("WebSocket upgrade timed out"))?
             .map_err(|_| anyhow::anyhow!("WebSocket upgrade failed"))?;
         crate::replies::catch_up(&self.orchestrator, &self.did).await?;
         drop(guard);

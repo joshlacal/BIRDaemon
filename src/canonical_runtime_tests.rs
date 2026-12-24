@@ -1997,6 +1997,8 @@ async fn accepted_room_stops_waiting_once_the_server_closes_it() {
         // Also the answer while a returning device waits to be let back in.
         (refusal(400, "AccessOutsideMembershipInterval"), true, false),
         (read("active"), true, true),
+        // Removed and invited again: the acceptance above is spent.
+        (read("pending"), false, false),
         (refusal(400, "NotEntitled"), false, false),
         (refusal(400, "ConversationNotFound"), false, false),
     ] {
