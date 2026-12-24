@@ -37,11 +37,13 @@ CHAT_LAB_LIVE=1 node --test test/live.test.mjs             # the real server and
 ## Run and connect
 
 ```bash
-node setup.mjs https://YOUR-PUBLIC-ADDRESS                 # asks for a passphrase; stores only its scrypt hash
-node server.mjs                                            # 127.0.0.1:8790 only
+./connect.sh                                               # asks for a passphrase, stores only its scrypt hash, prints the address
+./connect.sh stop                                          # closes the address and stops the server
 ```
 
-A Claude custom connector needs an HTTPS address, so put a tunnel in front, for example `tailscale funnel --bg --https=8443 http://127.0.0.1:8790`, and add `https://YOUR-PUBLIC-ADDRESS/mcp` as the connector. Never tunnel port 8789: BIRDaemon does not sign in to it.
+A Claude custom connector needs an HTTPS address. `connect.sh` opens one with Tailscale Funnel, on port 10000 unless you name 443 or 8443, and refuses a port that already serves something else. The server stops when the computer restarts, and the address then answers with an error until you run it again.
+
+For another tunnel, run `node setup.mjs https://YOUR-PUBLIC-ADDRESS`, then `node server.mjs`, which listens on `127.0.0.1:8790` only, and add `https://YOUR-PUBLIC-ADDRESS/mcp` as the connector. Never tunnel port 8789: BIRDaemon does not sign in to it.
 
 To answer through BIRDaemon, add this to `~/.birdaemon-chat-mcp/config.json` and restart. The text those accounts send to BIRDaemon then goes to Claude.
 
