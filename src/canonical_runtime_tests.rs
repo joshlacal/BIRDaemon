@@ -1892,7 +1892,7 @@ async fn only_invitations_from_listed_accounts_are_accepted() {
         .into_iter()
         .map(|(room, _)| room)
         .collect();
-    assert_eq!(rooms, [listed.clone()]);
+    assert_eq!(rooms, std::slice::from_ref(&listed));
     assert_eq!(
         crate::replies::waiting_rooms(&orch, TEST_DID)
             .await
