@@ -102,17 +102,22 @@ impl BirdBot {
                 self.process_replies().await?;
             }
         };
-        tokio::pin!(dispatch);
+        // Runs beside `dispatch`, never inside a branch: both take the sync lock, and a
+        // branch that waits for it would stop polling the future that holds it.
+        let periodic = async {
+            loop {
+                sync_interval.tick().await;
+                self.sync_and_reconnect_if_needed(&ws_reconnect).await;
+            }
+        };
         tracing::info!("Bot event loop running. Waiting for messages...");
-        loop {
-            tokio::select! {
-                result=&mut dispatch=>return result,
-                _=sync_interval.tick()=>self.sync_and_reconnect_if_needed(&ws_reconnect).await,
-                _=tokio::signal::ctrl_c()=>{
-                    let _=shutdown_tx.send(true);
-                    self.orchestrator.shutdown().await;
-                    break;
-                }
+        // `select!` drops both futures, and any lock they hold, before running a branch.
+        tokio::select! {
+            result=dispatch=>return result,
+            ()=periodic=>{}
+            _=tokio::signal::ctrl_c()=>{
+                let _=shutdown_tx.send(true);
+                self.orchestrator.shutdown().await;
             }
         }
         tracing::info!("BIRD bot shut down");
@@ -189,18 +194,25 @@ impl BirdBot {
         let waited = self.waiting().await;
         let count_before = self.orchestrator.conversations().lock().await.len();
 
-        if let Err(e) = self.orchestrator.sync_with_server(false).await {
-            tracing::warn!("Periodic sync failed: {}", e);
-            return;
-        }
+        // Messages and accepted rooms are read without a new inventory, so a failed sync
+        // does not hold them back.
+        let synced = match self.orchestrator.sync_with_server(false).await {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!(%error, "Periodic sync failed");
+                false
+            }
+        };
         if let Err(error) =
             crate::replies::resume_accepted_welcomes(&self.orchestrator, &self.did).await
         {
             tracing::warn!(%error,"Accepted Welcome deferred");
         }
-        self.invitations
-            .accept_listed(&self.orchestrator, &self.did)
-            .await;
+        if synced {
+            self.invitations
+                .accept_listed(&self.orchestrator, &self.did)
+                .await;
+        }
 
         if let Err(error) = crate::replies::catch_up(&self.orchestrator, &self.did).await {
             tracing::warn!(%error,"Reply catch-up deferred");

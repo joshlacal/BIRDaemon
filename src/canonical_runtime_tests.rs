@@ -1775,30 +1775,11 @@ async fn invitation_server(
     }
 }
 
-#[tokio::test]
-async fn only_invitations_from_listed_accounts_are_accepted() {
-    let listed = "11111111-1111-4111-9111-111111111111".to_owned();
-    let unlisted = "21111111-1111-4111-9111-111111111111".to_owned();
-    let replaced = "31111111-1111-4111-9111-111111111111".to_owned();
-    let refused = "41111111-1111-4111-9111-111111111111".to_owned();
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base_url = format!("http://{}/", listener.local_addr().unwrap());
-    let accepted = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let server = tokio::spawn(invitation_server(
-        listener,
-        vec![
-            (listed.clone(), vec![INVITER]),
-            (unlisted.clone(), vec![STRANGER]),
-            // Re-invited by somebody else after the listed account was checked.
-            (replaced.clone(), vec![INVITER, STRANGER]),
-            (refused.clone(), vec![INVITER]),
-        ],
-        refused.clone(),
-        accepted.clone(),
-    ));
-
-    let tmp = TempDir::new("listed-invitations");
+/// An enrolled orchestrator whose chat requests go to `base_url`.
+async fn nest_orchestrator(
+    tmp: &TempDir,
+    base_url: &str,
+) -> (Arc<crate::BirdOrchestrator>, Arc<SqliteStorage>) {
     let scoped_did = format!("{TEST_DID}#{TEST_DEVICE_ID}");
     let keychain = FileKeychain::new(tmp.path().join("keychain.json")).unwrap();
     let mls_context = MLSContext::new(
@@ -1837,7 +1818,7 @@ async fn only_invitations_from_listed_accounts_are_accepted() {
             "secret".into(),
         )
         .with_chat_authority(
-            Arc::new(NestClient::new(&base_url).unwrap()),
+            Arc::new(NestClient::new(base_url).unwrap()),
             authority,
             credentials.clone(),
         ),
@@ -1855,6 +1836,34 @@ async fn only_invitations_from_listed_accounts_are_accepted() {
     storage
         .initialize_reply_tracking(TEST_DEVICE_ID, 7)
         .unwrap();
+    (orch, storage)
+}
+
+#[tokio::test]
+async fn only_invitations_from_listed_accounts_are_accepted() {
+    let listed = "11111111-1111-4111-9111-111111111111".to_owned();
+    let unlisted = "21111111-1111-4111-9111-111111111111".to_owned();
+    let replaced = "31111111-1111-4111-9111-111111111111".to_owned();
+    let refused = "41111111-1111-4111-9111-111111111111".to_owned();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}/", listener.local_addr().unwrap());
+    let accepted = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let server = tokio::spawn(invitation_server(
+        listener,
+        vec![
+            (listed.clone(), vec![INVITER]),
+            (unlisted.clone(), vec![STRANGER]),
+            // Re-invited by somebody else after the listed account was checked.
+            (replaced.clone(), vec![INVITER, STRANGER]),
+            (refused.clone(), vec![INVITER]),
+        ],
+        refused.clone(),
+        accepted.clone(),
+    ));
+
+    let tmp = TempDir::new("listed-invitations");
+    let (orch, storage) = nest_orchestrator(&tmp, &base_url).await;
     for (room, inviter) in [
         (&listed, INVITER),
         (&unlisted, STRANGER),
@@ -1878,6 +1887,11 @@ async fn only_invitations_from_listed_accounts_are_accepted() {
             },
         );
     }
+
+    // The SDK may accept by itself while syncing; nothing it signs may leave.
+    assert!(orch.accept_conversation(&unlisted).await.is_err());
+    assert!(accepted.lock().unwrap().is_empty());
+    assert!(storage.accepted_welcomes().unwrap().is_empty());
 
     let invitations = crate::invitations::Invitations::new(vec![INVITER.into()]);
     invitations.accept_listed(&orch, TEST_DID).await;
@@ -1903,5 +1917,109 @@ async fn only_invitations_from_listed_accounts_are_accepted() {
     // The next pass repeats neither the acceptance nor, this soon, the failures.
     invitations.accept_listed(&orch, TEST_DID).await;
     assert_eq!(accepted.lock().unwrap().len(), 2);
+    server.abort();
+}
+
+#[tokio::test]
+async fn accepted_room_stops_waiting_once_the_server_closes_it() {
+    const ROOM: &str = "51111111-1111-4111-9111-111111111111";
+    const RECOVERY: &str = "61111111-1111-4111-9111-111111111111";
+    let state = |status: &str| {
+        let mut state = invited_state(ROOM, INVITER);
+        state["participants"][1]["status"] = json!(status);
+        if status != "pending" {
+            state["participants"][1]
+                .as_object_mut()
+                .unwrap()
+                .remove("invitationProvenance");
+        }
+        state
+    };
+    let read = |status: &str| {
+        (
+            200,
+            json!({"state": state(status), "pendingResetRequests": [], "pendingLeaveRequests": [], "accountDeletions": []}),
+        )
+    };
+    let refusal = |status, code: &str| (status, json!({"error": code, "message": ""}));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}/", listener.local_addr().unwrap());
+    let answer = Arc::new(std::sync::Mutex::new((200_u16, json!({}))));
+    let answers = answer.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0_u8; 8192];
+            let n = stream.read(&mut request).await.unwrap();
+            let request = String::from_utf8_lossy(&request[..n]).into_owned();
+            let (status, body) =
+                if request.starts_with("GET /xrpc/blue.catbird.chat.getConversationState?") {
+                    answers.lock().unwrap().clone()
+                } else {
+                    // No inventory, so no Welcome can be found.
+                    (
+                        503,
+                        json!({"error": "TemporarilyUnavailable", "message": ""}),
+                    )
+                };
+            let body = body.to_string();
+            let response = format!(
+                "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len(),
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        }
+    });
+
+    let tmp = TempDir::new("closed-invitation");
+    let (orch, storage) = nest_orchestrator(&tmp, &base_url).await;
+    orch.conversations().lock().await.insert(
+        ROOM.into(),
+        catbird_mls::orchestrator::ConversationView {
+            group_id: hex::encode([2_u8; 32]),
+            conversation_id: ROOM.into(),
+            epoch: 7,
+            members: vec![],
+            metadata: None,
+            created_at: None,
+            updated_at: None,
+            sequencer_did: None,
+            canonical_state: Some(serde_json::from_value(state("active")).unwrap()),
+        },
+    );
+
+    // (answer, row kept, still waiting)
+    for (reply, kept, waiting) in [
+        (read("active"), true, true),
+        (refusal(503, "TemporarilyUnavailable"), true, true),
+        (refusal(400, "DeviceRevoked"), true, true),
+        // Also the answer while a returning device waits to be let back in.
+        (refusal(400, "AccessOutsideMembershipInterval"), true, false),
+        (read("active"), true, true),
+        (refusal(400, "NotEntitled"), false, false),
+        (refusal(400, "ConversationNotFound"), false, false),
+    ] {
+        storage
+            .retain_accepted_welcome(ROOM, RECOVERY, &hex::encode([2_u8; 32]), 0, 42)
+            .unwrap();
+        *answer.lock().unwrap() = reply.clone();
+        crate::replies::resume_accepted_welcomes(&orch, TEST_DID)
+            .await
+            .unwrap();
+        assert_eq!(
+            !storage.accepted_welcomes().unwrap().is_empty(),
+            kept,
+            "{reply:?}"
+        );
+        assert_eq!(
+            !crate::replies::waiting_rooms(&orch, TEST_DID)
+                .await
+                .unwrap()
+                .is_empty(),
+            waiting,
+            "{reply:?}"
+        );
+    }
     server.abort();
 }

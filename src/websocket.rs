@@ -107,11 +107,14 @@ impl MlsWebSocket {
             if self.orchestrator.storage().accepted_welcomes()?.is_empty() {
                 return Ok(());
             }
-            if self.waiting().await? {
-                self.poll(tx).await?;
-            } else if !crate::replies::sync_accepted(&self.orchestrator, &self.did).await? {
-                return Ok(());
+            if !self.waiting().await? {
+                match crate::replies::sync_accepted(&self.orchestrator, &self.did).await {
+                    Ok(false) => return Ok(()),
+                    Ok(true) => {}
+                    Err(error) => tracing::warn!(%error, "Accepted conversations not synced"),
+                }
             }
+            self.poll(tx).await?;
         }
         tracing::info!("Waiting for a member to let this device in; polling other conversations");
         let mut look = true;
@@ -193,15 +196,38 @@ impl MlsWebSocket {
                         // `wait_for_welcomes`. Messages are still read; only a Welcome
                         // is worth an inventory read.
                         behind = true;
-                        if event_type(&event).as_deref()
-                            == Some("blue.catbird.chat.defs#welcomeAvailableEvent")
-                        {
-                            match crate::replies::sync_accepted(&self.orchestrator, &self.did).await
-                            {
-                                Ok(false) => return Ok(()),
-                                Ok(true) => {}
-                                Err(error) => tracing::warn!(%error, "Accepted Welcome deferred"),
+                        match event_type(&event).as_deref() {
+                            Some("blue.catbird.chat.defs#welcomeAvailableEvent") => {
+                                match crate::replies::sync_accepted(&self.orchestrator, &self.did)
+                                    .await
+                                {
+                                    Ok(false) => return Ok(()),
+                                    Ok(true) => {}
+                                    Err(error) => {
+                                        tracing::warn!(%error, "Accepted Welcome deferred")
+                                    }
+                                }
                             }
+                            // The room that closed may be one this device waits for.
+                            Some(
+                                "blue.catbird.chat.defs#accessEndedEvent"
+                                | "blue.catbird.chat.defs#conversationClosedEvent",
+                            ) => {
+                                crate::replies::resume_accepted_welcomes(
+                                    &self.orchestrator,
+                                    &self.did,
+                                )
+                                .await?;
+                                if !self.waiting().await? {
+                                    return Ok(());
+                                }
+                            }
+                            // Frequent, and never a message to read.
+                            Some(
+                                "blue.catbird.chat.defs#typingEvent"
+                                | "blue.catbird.chat.defs#watermarkEvent",
+                            ) => continue,
+                            _ => {}
                         }
                         self.poll(tx).await?;
                         continue;

@@ -52,7 +52,17 @@ impl SqliteStorage {
     }
     pub(crate) fn finish_welcome(&self, room: &str, recovery: &str) -> anyhow::Result<()> {
         self.conn.lock().unwrap().execute("DELETE FROM bot_accepted_welcomes WHERE owner=?1 AND room=?2 AND recovery=?3 AND (device,auth_generation)=(SELECT device,auth_generation FROM bot_accounts WHERE owner=?1)",(&self.owner_did,room,recovery))?;
+        self.access.lock().unwrap().remove(recovery);
         Ok(())
+    }
+    pub(crate) fn set_access(&self, recovery: &str, access: Access) {
+        self.access
+            .lock()
+            .unwrap()
+            .insert(recovery.to_owned(), access);
+    }
+    pub(crate) fn access(&self, recovery: &str) -> Option<Access> {
+        self.access.lock().unwrap().get(recovery).copied()
     }
 
     pub(crate) fn unseeded_reply_rooms(&self) -> anyhow::Result<Vec<String>> {

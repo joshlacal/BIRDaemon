@@ -1,8 +1,12 @@
-use crate::{storage::SqliteStorage, BirdOrchestrator};
+use crate::{
+    storage::{Access, SqliteStorage},
+    BirdOrchestrator,
+};
 use anyhow::{Context, Result};
 use catbird_mls::orchestrator::{
     api_client::MLSAPIClient,
     canonical_transport::{CanonicalOperation, PreparedRequest},
+    error::OrchestratorError,
     MlsCryptoContext,
 };
 use std::{collections::HashSet, sync::Arc};
@@ -22,11 +26,16 @@ tokio::task_local! {
     pub(crate) static REPLY: (Arc<SqliteStorage>, String, String);
 }
 
-/// Where an accepted room stands in the last synced inventory.
+/// Where an accepted room stands in the last synced inventory, corrected by any newer answer.
 #[derive(Debug, PartialEq)]
 enum Standing {
+    /// The acceptance has no confirmed effect yet: the server still lists an invitation.
+    Invited,
     /// Accepted, but no member's device has let this one in yet.
     Waiting,
+    /// Accepted by an account whose device was in the room before. The server withholds
+    /// the room from that device until a member lets it back in.
+    Withheld,
     /// This device is in the room's current group.
     Joined,
     /// The room closed or this account left it, so no Welcome will come.
@@ -39,12 +48,16 @@ fn standing(
     device: &str,
     holds_group: impl FnOnce(&[u8]) -> bool,
 ) -> Standing {
-    let member = state.participants.iter().any(|participant| {
-        participant.user_did.as_str() == did
-            && matches!(participant.status.as_str(), "active" | "pending")
-    });
-    if state.coordinates.lifecycle.as_str() != "active" || !member {
-        return Standing::Ended;
+    let status = state
+        .participants
+        .iter()
+        .find(|participant| participant.user_did.as_str() == did)
+        .map(|participant| participant.status.as_str());
+    match status {
+        _ if state.coordinates.lifecycle.as_str() != "active" => return Standing::Ended,
+        Some("active") => {}
+        Some("pending") => return Standing::Invited,
+        _ => return Standing::Ended,
     }
     let listed = state.leaves.iter().any(|leaf| {
         leaf.user_did.as_str() == did
@@ -88,9 +101,48 @@ async fn accepted_rooms(
                                 .unwrap_or(false)
                     })
                 });
+            let standing = match (standing, orch.storage().access(&recovery)) {
+                (Some(Standing::Invited), Some(Access::Open)) => Some(Standing::Waiting),
+                (Some(Standing::Waiting), Some(Access::Withheld)) => Some(Standing::Withheld),
+                (standing, _) => standing,
+            };
             (room, recovery, standing)
         })
         .collect())
+}
+
+/// What the server says about reading a room's state.
+#[derive(Debug, PartialEq)]
+enum Refusal {
+    /// The room closed, or this account is no longer in it.
+    Ended,
+    /// This device was in the room before and is not in it now.
+    Withheld,
+}
+
+/// Read the error code rather than the status: the server answers 400 for each of these.
+fn refusal(error: &OrchestratorError) -> Option<Refusal> {
+    let OrchestratorError::ServerError { body, .. } = error else {
+        return None;
+    };
+    let body: serde_json::Value = serde_json::from_str(body).ok()?;
+    match body["error"].as_str()? {
+        "ConversationNotFound" | "NotEntitled" => Some(Refusal::Ended),
+        "AccessOutsideMembershipInterval" => Some(Refusal::Withheld),
+        _ => None,
+    }
+}
+
+/// Whether reading this room failed because it is closed to this device.
+pub(crate) fn closed_to_this_device(error: &OrchestratorError) -> bool {
+    refusal(error).is_some()
+        || matches!(
+            error,
+            OrchestratorError::ServerError {
+                status: 403 | 404,
+                ..
+            }
+        )
 }
 
 /// Accepted rooms this device is not in yet. The subscription's own inventory sync fails
@@ -108,6 +160,9 @@ pub(crate) async fn waiting_rooms(orch: &BirdOrchestrator, did: &str) -> Result<
 /// The delivery service allows eight inventory reads per 15 minutes, so this makes none
 /// unless a Welcome is there to join with. Sync joins most rooms by itself; what is left
 /// here is to record that, or to join from the exact Welcome this device asked for.
+///
+/// The inventory drops a room that closed or removed this account, and sync then keeps the
+/// room's old view. So each room not joined yet is also read directly.
 pub(crate) async fn resume_accepted_welcomes(orch: &BirdOrchestrator, did: &str) -> Result<()> {
     for (room, recovery, standing) in accepted_rooms(orch, did).await? {
         let result = async {
@@ -121,7 +176,33 @@ pub(crate) async fn resume_accepted_welcomes(orch: &BirdOrchestrator, did: &str)
                     orch.storage().finish_welcome(&room, &recovery)?;
                     tracing::info!(conversation_id=%room,"Joined accepted conversation");
                 }
-                Some(Standing::Waiting) | None => {
+                Some(Standing::Invited | Standing::Waiting | Standing::Withheld) | None => {
+                    match orch.api_client().current_conversation_state(&room).await {
+                        Ok(state) => {
+                            match self::standing(&state, did, "", |_| false) {
+                                Standing::Ended => {
+                                    orch.storage().finish_welcome(&room, &recovery)?;
+                                    tracing::info!(conversation_id=%room,"Accepted conversation has ended");
+                                    return Ok(());
+                                }
+                                Standing::Invited => return Ok(()),
+                                _ => orch.storage().set_access(&recovery, Access::Open),
+                            }
+                        }
+                        Err(error) => match refusal(&error) {
+                            Some(Refusal::Ended) => {
+                                orch.storage().finish_welcome(&room, &recovery)?;
+                                tracing::info!(conversation_id=%room,"Accepted conversation has ended");
+                                return Ok(());
+                            }
+                            Some(Refusal::Withheld) => {
+                                orch.storage().set_access(&recovery, Access::Withheld);
+                                return Ok(());
+                            }
+                            // A Welcome may still be there to join with.
+                            None => tracing::warn!(conversation_id=%room,%error,"Accepted conversation unreadable"),
+                        },
+                    }
                     match orch
                         .api_client()
                         .pending_welcome_in_synced_inventory(&room, Some(&recovery))
@@ -135,10 +216,7 @@ pub(crate) async fn resume_accepted_welcomes(orch: &BirdOrchestrator, did: &str)
                             orch.storage().finish_welcome(&room, &recovery)?;
                             tracing::info!(conversation_id=%room,"Joined accepted conversation");
                         }
-                        Err(catbird_mls::orchestrator::error::OrchestratorError::ServerError {
-                            status: 404,
-                            ..
-                        }) => {}
+                        Err(OrchestratorError::ServerError { status: 404, .. }) => {}
                         Err(error) => return Err(error.into()),
                     }
                 }
@@ -162,11 +240,18 @@ pub(crate) async fn sync_accepted(orch: &BirdOrchestrator, did: &str) -> Result<
 }
 
 pub(crate) async fn catch_up(orch: &BirdOrchestrator, did: &str) -> Result<()> {
-    crate::initialize_joined_coordinates(orch, orch.credentials(), did).await?;
-    let waiting = waiting_rooms(orch, did).await?;
+    if let Err(error) = crate::initialize_joined_coordinates(orch, orch.credentials(), did).await {
+        tracing::warn!(%error,"Joined conversation not verified yet");
+    }
+    let outside: HashSet<String> = accepted_rooms(orch, did)
+        .await?
+        .into_iter()
+        .filter(|(_, _, standing)| matches!(standing, Some(Standing::Waiting | Standing::Withheld)))
+        .map(|(room, _, _)| room)
+        .collect();
     let rooms = orch.conversations().lock().await.clone();
     for (id, room) in rooms {
-        if waiting.contains(&id) {
+        if outside.contains(&id) {
             continue;
         }
         let Some(state) = room.canonical_state else {
@@ -271,7 +356,7 @@ pub(crate) async fn replay(orch: &BirdOrchestrator, room: &str, bytes: Vec<u8>) 
 
 #[cfg(test)]
 mod standing_tests {
-    use super::{standing, Standing};
+    use super::{refusal, standing, OrchestratorError, Refusal, Standing};
     use serde_json::{json, Value};
 
     const DID: &str = "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb";
@@ -302,6 +387,33 @@ mod standing_tests {
         assert_eq!(check(true, |_| {}), Standing::Waiting);
         assert_eq!(check(false, let_in), Standing::Waiting);
         assert_eq!(check(true, let_in), Standing::Joined);
+    }
+
+    #[test]
+    fn unconfirmed_acceptance_is_not_waiting() {
+        assert_eq!(
+            check(false, |value| value["participants"][1]["status"] =
+                json!("pending")),
+            Standing::Invited
+        );
+    }
+
+    #[test]
+    fn refusals_are_read_from_the_error_code() {
+        let refused = |status, code: &str| {
+            refusal(&OrchestratorError::ServerError {
+                status,
+                body: json!({"error": code, "message": ""}).to_string(),
+            })
+        };
+        assert_eq!(refused(400, "NotEntitled"), Some(Refusal::Ended));
+        assert_eq!(refused(400, "ConversationNotFound"), Some(Refusal::Ended));
+        assert_eq!(
+            refused(400, "AccessOutsideMembershipInterval"),
+            Some(Refusal::Withheld)
+        );
+        assert_eq!(refused(400, "DeviceRevoked"), None);
+        assert_eq!(refused(503, "TemporarilyUnavailable"), None);
     }
 
     #[test]
