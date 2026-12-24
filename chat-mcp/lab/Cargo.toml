@@ -1,0 +1,36 @@
+[package]
+name = "chat-lab"
+version = "0.1.0"
+edition = "2024"
+description = "Local throwaway encrypted-chat server and accounts for BIRDaemon's chat MCP"
+license = "MIT OR Apache-2.0"
+publish = false
+
+# Its own workspace and lock: bird-daemon's build and pins don't change.
+[workspace]
+
+[dependencies]
+anyhow = "1"
+axum = "0.8"
+base64 = "0.22"
+# fixture-public-reads: the test support answers identity lookups, so none of these
+# made-up accounts is looked up on the network.
+catbird_mls = { path = "../../../catbird-mls", features = ["labyrinth", "fixture-public-reads"] }
+chrono = "0.4"
+hex = "0.4"
+multibase = "0.9"
+p256 = { version = "0.13", features = ["ecdsa", "pem", "pkcs8"] }
+petrel-core = { path = "../../../Petrel/rust/petrel-core" }
+petrel-repo = { path = "../../../Petrel/rust/petrel-repo" }
+petrel-spaces = { path = "../../../Petrel/rust/petrel-spaces" }
+rand = "0.8"
+reqwest = { version = "0.12", features = ["json"] }
+serde = { version = "1", features = ["derive"] }
+serde_ipld_dagcbor = "0.6"
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+tokio = { version = "1", features = ["full"] }
+tokio-postgres = { version = "0.7", features = ["with-chrono-0_4", "with-uuid-1", "with-serde_json-1"] }
+url = "2"
+uuid = { version = "1", features = ["v4"] }
