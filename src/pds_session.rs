@@ -296,7 +296,118 @@ mod tests {
         }
     }
 
-    fn session(pds: Arc<LocalPds>) -> PdsSession {
+    /// A repository that starts with `records` and accepts one declaration.
+    struct RecordPds {
+        records: std::sync::Mutex<Vec<serde_json::Value>>,
+        created: std::sync::Mutex<Vec<serde_json::Value>>,
+    }
+
+    impl OAuthIdentityResolver for RecordPds {
+        fn resolve_identity<'a>(
+            &'a self,
+            id: &'a AtIdentifier,
+            force: bool,
+        ) -> BoxFuture<'a, std::result::Result<OAuthIdentity, OAuthIdentityError>> {
+            Box::pin(async move {
+                LocalPds(AtomicUsize::new(0))
+                    .resolve_identity(id, force)
+                    .await
+            })
+        }
+    }
+
+    impl HttpTransport for RecordPds {
+        async fn send(
+            &self,
+            request: Request<Bytes>,
+            _: &SendOptions,
+        ) -> std::result::Result<Response<Bytes>, TransportError> {
+            let body = match request.uri().path().rsplit('.').next().unwrap() {
+                "createSession" => {
+                    json!({"did":DID, "handle":HANDLE, "accessJwt":"a", "refreshJwt":"r"})
+                }
+                "listRecords" => json!({"records": *self.records.lock().unwrap()}),
+                "createRecord" => {
+                    let input: serde_json::Value = serde_json::from_slice(request.body()).unwrap();
+                    let uri = format!(
+                        "at://{DID}/{}/{}",
+                        input["collection"].as_str().unwrap(),
+                        input["rkey"].as_str().unwrap()
+                    );
+                    self.records
+                        .lock()
+                        .unwrap()
+                        .push(json!({"uri": uri, "cid": "test", "value": input["record"]}));
+                    self.created.lock().unwrap().push(input);
+                    json!({"uri": uri, "cid": "test"})
+                }
+                other => panic!("unexpected call {other}"),
+            };
+            Ok(Response::builder()
+                .status(200)
+                .header("content-type", "application/json")
+                .body(Bytes::from(serde_json::to_vec(&body).unwrap()))
+                .unwrap())
+        }
+    }
+
+    async fn declare(records: Vec<serde_json::Value>) -> Vec<serde_json::Value> {
+        let pds = Arc::new(RecordPds {
+            records: std::sync::Mutex::new(records),
+            created: Default::default(),
+        });
+        let session = session(pds.clone());
+        session.login(HANDLE, "test-password").await.unwrap();
+        let client = crate::xrpc_client::BirdApiClient::new(
+            ENDPOINT.into(),
+            session,
+            DID.into(),
+            "test-password".into(),
+        );
+        for _ in 0..2 {
+            client
+                .ensure_chat_declaration_published("did:web:chat.example.com")
+                .await
+                .unwrap();
+        }
+        let created = pds.created.lock().unwrap().clone();
+        created
+    }
+
+    #[tokio::test]
+    async fn chat_declaration_is_published_once_and_never_replaced() {
+        let created = declare(vec![]).await;
+        assert_eq!(created.len(), 1);
+        assert_eq!(created[0]["repo"], DID);
+        assert_eq!(created[0]["collection"], "blue.catbird.chat.declaration");
+        assert_eq!(created[0]["rkey"], "self");
+        assert_eq!(
+            created[0]["record"]["$type"],
+            "blue.catbird.chat.declaration"
+        );
+        assert_eq!(created[0]["record"]["protocolVersion"], "2");
+        assert!(created[0]["record"]["createdAt"]
+            .as_str()
+            .unwrap()
+            .ends_with('Z'));
+        assert_eq!(created[0]["record"]["allowIncoming"], "all");
+        assert_eq!(
+            created[0]["record"]["deliveryService"],
+            "did:web:chat.example.com"
+        );
+
+        let owner_choice = json!({
+            "uri": format!("at://{DID}/blue.catbird.chat.declaration/self"),
+            "cid": "test",
+            "value": {"allowIncoming": "none"}
+        });
+        assert!(declare(vec![owner_choice]).await.is_empty());
+    }
+
+    fn session<T>(pds: Arc<T>) -> PdsSession
+    where
+        T: HttpTransport + OAuthIdentityResolver + 'static,
+    {
         let accounts = Arc::new(AccountManager::new(
             SessionStore::new(Arc::new(MemorySecretStore::new()), "birdaemon").unwrap(),
         ));

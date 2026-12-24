@@ -111,6 +111,21 @@ struct CallAuthority {
     snapshot: AuthoritySnapshot,
 }
 
+/// Whether the delivery service turned an acceptance down for good, so no Welcome will come.
+fn refuses_acceptance(status: u16, body: &[u8]) -> bool {
+    let code = serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|value| value["error"].as_str().map(str::to_owned));
+    // `InvitationNotPending` can answer a repeat of an acceptance that did go through.
+    // Reading the room afterwards settles which it was.
+    (400..500).contains(&status)
+        && code.as_deref() != Some("InvitationNotPending")
+        && !catbird_mls::orchestrator::canonical_transport::is_transient_wire_failure(
+            status,
+            code.as_deref(),
+        )
+}
+
 impl BirdApiClient {
     pub fn new(
         pds_endpoint: String,
@@ -393,6 +408,16 @@ impl BirdApiClient {
         recovery: Option<&str>,
     ) -> Result<Vec<u8>> {
         self.get_conversations(100, None).await?;
+        self.pending_welcome_in_synced_inventory(conversation_id, recovery)
+            .await
+    }
+
+    /// Look for a Welcome in the inventory the last sync read, without reading another.
+    pub(crate) async fn pending_welcome_in_synced_inventory(
+        &self,
+        conversation_id: &str,
+        recovery: Option<&str>,
+    ) -> Result<Vec<u8>> {
         let call = self.authority_for_call()?;
         self.fetch_pending_welcome(&call, conversation_id, recovery)
             .await
@@ -990,6 +1015,15 @@ fn parse_entry_cursor(cursor: Option<&str>) -> Result<i64> {
     Ok(value)
 }
 
+/// Name the same protocol versions as the SDK's own inventory reads. The server keeps one
+/// inventory per set of versions and refuses a page that names another set, so a different
+/// set here would spend two of the eight inventories it allows per 15 minutes.
+fn append_inventory_scope(query: &mut url::form_urlencoded::Serializer<'_, String>) {
+    for version in ["1", "2"] {
+        query.append_pair("supportedProtocolVersions", version);
+    }
+}
+
 fn canonical_get_conversations_path(
     actor_device_id: &str,
     limit: u32,
@@ -998,6 +1032,7 @@ fn canonical_get_conversations_path(
     let mut query = url::form_urlencoded::Serializer::new(String::new());
     query.append_pair("actorDeviceId", actor_device_id);
     query.append_pair("limit", &limit.to_string());
+    append_inventory_scope(&mut query);
     if let Some(cursor) = cursor {
         query.append_pair("pageCursor", cursor);
     }
@@ -1045,6 +1080,7 @@ fn canonical_get_pending_welcomes_path(
     query.append_pair("actorDeviceId", actor_device_id);
     query.append_pair("inventorySessionId", inventory_session_id);
     query.append_pair("limit", &limit.to_string());
+    append_inventory_scope(&mut query);
     if let Some(cursor) = cursor {
         query.append_pair("pageCursor", cursor);
     }
@@ -1172,51 +1208,73 @@ impl MLSAPIClient for BirdApiClient {
     async fn submit_prepared_request(&self, request: PreparedRequest) -> Result<GatewayResponse> {
         let call = self.authority_for_call()?;
         validate_prepared_request_scope(&request, &call.snapshot)?;
+        let mut accepting = None;
         if request.operation == CanonicalOperation::AcceptConversation {
-            if let Ok((db, room)) = crate::replies::EXPLICIT_ACCEPT.try_with(Clone::clone) {
-                let value: serde_json::Value =
-                    serde_json::from_slice(request.body.as_deref().unwrap_or_default())
-                        .map_err(|e| OrchestratorError::Serialization(e.to_string()))?;
-                let body = &value["signedRequest"]["body"];
-                if let Some(id) = body["recoveryRequestId"].as_str() {
-                    if body["prior"]["conversationId"] != room
-                        || uuid::Uuid::parse_str(id)
-                            .ok()
-                            .is_none_or(|id| id.get_version_num() != 4)
-                    {
-                        return Err(OrchestratorError::InvalidInput(
-                            "invalid consent binding".into(),
-                        ));
-                    }
-                    use base64::Engine as _;
-                    let next = &body["next"];
-                    let raw = next["groupId"]
-                        .as_str()
-                        .or_else(|| next["groupId"]["$bytes"].as_str())
-                        .ok_or_else(|| {
-                            OrchestratorError::InvalidInput("missing accepted group".into())
-                        })?;
-                    let group = base64::engine::general_purpose::STANDARD
-                        .decode(raw)
-                        .map_err(|e| OrchestratorError::Serialization(e.to_string()))?;
-                    let generation =
-                        next["generation"]
-                            .as_i64()
-                            .filter(|v| *v >= 0)
-                            .ok_or_else(|| {
-                                OrchestratorError::InvalidInput(
-                                    "missing accepted generation".into(),
-                                )
-                            })?;
-                    let version = next["stateVersion"]
+            // The SDK can also decide to accept while syncing. Only an invitation this
+            // process chose may leave.
+            let accept = crate::replies::EXPLICIT_ACCEPT
+                .try_with(Clone::clone)
+                .map_err(|_| {
+                    OrchestratorError::InvalidInput("invitation was not chosen here".into())
+                })?;
+            let value: serde_json::Value =
+                serde_json::from_slice(request.body.as_deref().unwrap_or_default())
+                    .map_err(|e| OrchestratorError::Serialization(e.to_string()))?;
+            let body = &value["signedRequest"]["body"];
+            // The invitation can be replaced between the check and this request.
+            let inviter = body["invitationProvenance"]["invitedByDid"].as_str();
+            if accept.inviters.as_ref().is_some_and(|allowed| {
+                !inviter.is_some_and(|did| allowed.iter().any(|allowed| allowed == did))
+            }) {
+                return Err(OrchestratorError::InvalidInput(
+                    "invitation no longer comes from a listed account".into(),
+                ));
+            }
+            if let Some(id) = body["recoveryRequestId"].as_str() {
+                if body["prior"]["conversationId"] != accept.room
+                    || uuid::Uuid::parse_str(id)
+                        .ok()
+                        .is_none_or(|id| id.get_version_num() != 4)
+                {
+                    return Err(OrchestratorError::InvalidInput(
+                        "invalid consent binding".into(),
+                    ));
+                }
+                use base64::Engine as _;
+                let next = &body["next"];
+                let raw = next["groupId"]
+                    .as_str()
+                    .or_else(|| next["groupId"]["$bytes"].as_str())
+                    .ok_or_else(|| {
+                        OrchestratorError::InvalidInput("missing accepted group".into())
+                    })?;
+                let group = base64::engine::general_purpose::STANDARD
+                    .decode(raw)
+                    .map_err(|e| OrchestratorError::Serialization(e.to_string()))?;
+                let generation =
+                    next["generation"]
                         .as_i64()
                         .filter(|v| *v >= 0)
                         .ok_or_else(|| {
-                            OrchestratorError::InvalidInput("missing accepted version".into())
+                            OrchestratorError::InvalidInput("missing accepted generation".into())
                         })?;
-                    db.retain_accepted_welcome(&room, id, &hex::encode(group), generation, version)
-                        .map_err(|e| OrchestratorError::Api(e.to_string()))?;
-                }
+                let version = next["stateVersion"]
+                    .as_i64()
+                    .filter(|v| *v >= 0)
+                    .ok_or_else(|| {
+                        OrchestratorError::InvalidInput("missing accepted version".into())
+                    })?;
+                accept
+                    .storage
+                    .retain_accepted_welcome(
+                        &accept.room,
+                        id,
+                        &hex::encode(group),
+                        generation,
+                        version,
+                    )
+                    .map_err(|e| OrchestratorError::Api(e.to_string()))?;
+                accepting = Some((accept, id.to_owned()));
             }
         }
         let journal = if request.operation == CanonicalOperation::SendMessage {
@@ -1276,6 +1334,19 @@ impl MLSAPIClient for BirdApiClient {
             {
                 db.clear_refused(&id, &bytes)
                     .map_err(|e| OrchestratorError::Api(e.to_string()))?;
+            }
+        }
+        if let Some((accept, recovery)) = accepting {
+            if refuses_acceptance(response.status, &response.body) {
+                accept
+                    .storage
+                    .finish_welcome(&accept.room, &recovery)
+                    .map_err(|e| OrchestratorError::Api(e.to_string()))?;
+            } else if response.status == 200 {
+                // The local view shows an invitation until the next sync.
+                accept
+                    .storage
+                    .set_access(&recovery, crate::storage::Access::Open);
             }
         }
         self.observe_remote_binding_failure(&call, &response);
@@ -1739,6 +1810,45 @@ impl BirdApiClient {
         ))
     }
 
+    /// Publish `blue.catbird.chat.declaration/self` when the account has none.
+    /// An existing record is the account owner's choice and stays as it is.
+    pub async fn ensure_chat_declaration_published(&self, delivery_service: &str) -> Result<()> {
+        const COLLECTION: &str = "blue.catbird.chat.declaration";
+        let expected_uri = format!("at://{}/{COLLECTION}/self", self.did);
+        let declared = |records: &[serde_json::Value]| {
+            records
+                .iter()
+                .any(|row| row["uri"].as_str() == Some(&expected_uri))
+        };
+        if declared(&self.list_repo_records(COLLECTION).await?) {
+            return Ok(());
+        }
+        let body = catbird_mls::client::chat_wire::build_pds_chat_declaration_put_record_body(
+            &self.did,
+            delivery_service,
+        )?;
+        let creation = self
+            .session
+            .exchange(
+                &self.pds_endpoint,
+                &self.did,
+                &self.app_password,
+                reqwest::Method::POST,
+                "com.atproto.repo.createRecord",
+                &[],
+                Some(petrel::xrpc::XrpcBody::json(body)),
+            )
+            .await;
+        if declared(&self.list_repo_records(COLLECTION).await?) {
+            tracing::info!("Published the account's chat declaration");
+            return Ok(());
+        }
+        creation?;
+        Err(OrchestratorError::Credential(
+            "chat declaration is not visible at its owner PDS".into(),
+        ))
+    }
+
     async fn list_repo_records(&self, collection: &str) -> Result<Vec<serde_json::Value>> {
         let mut records = Vec::new();
         let mut cursor = None::<String>;
@@ -1895,8 +2005,9 @@ fn build_application_send_body(
 mod tests {
     use super::{
         build_application_send_body, canonical_entry_envelope, canonical_get_conversations_path,
-        canonical_get_entries_path, parse_entry_cursor, typing_transport_unavailable,
-        validate_prepared_request_scope, validate_stable_conversation_id,
+        canonical_get_entries_path, canonical_get_pending_welcomes_path, parse_entry_cursor,
+        refuses_acceptance, typing_transport_unavailable, validate_prepared_request_scope,
+        validate_stable_conversation_id,
     };
     use crate::chat_authority::{derive_key_id, AuthoritySnapshot};
     use base64::engine::general_purpose::STANDARD as B64;
@@ -1917,8 +2028,24 @@ mod tests {
         let path = canonical_get_conversations_path("device-1", 25, Some("cursor"));
         assert_eq!(
             path,
-            "/xrpc/blue.catbird.chat.getConversations?actorDeviceId=device-1&limit=25&pageCursor=cursor"
+            "/xrpc/blue.catbird.chat.getConversations?actorDeviceId=device-1&limit=25&supportedProtocolVersions=1&supportedProtocolVersions=2&pageCursor=cursor"
         );
+        assert_eq!(
+            canonical_get_pending_welcomes_path("device-1", "session", 100, None),
+            "/xrpc/blue.catbird.chat.getPendingWelcomes?actorDeviceId=device-1&inventorySessionId=session&limit=100&supportedProtocolVersions=1&supportedProtocolVersions=2"
+        );
+    }
+
+    #[test]
+    fn refused_acceptance_expects_no_welcome() {
+        let refused = |status, code: &str| {
+            refuses_acceptance(status, json!({"error": code}).to_string().as_bytes())
+        };
+        assert!(refused(403, "Forbidden"));
+        assert!(refused(400, "NotEntitled"));
+        assert!(!refused(400, "InvitationNotPending"));
+        assert!(!refused(400, "CapacityUnavailable"));
+        assert!(!refused(503, "TemporarilyUnavailable"));
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! SQLite-backed MLSStorageBackend implementation.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -13,9 +14,19 @@ use catbird_mls::orchestrator::types::*;
 
 pub(crate) mod replies;
 
+/// Whether an account that accepted an invitation may read the room yet.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Access {
+    Open,
+    Withheld,
+}
+
 pub struct SqliteStorage {
     conn: Mutex<Connection>,
     owner_did: String,
+    /// What the delivery service last answered about each accepted room, by recovery ID.
+    /// Newer than the synced inventory; read again after a restart.
+    access: Mutex<HashMap<String, Access>>,
 }
 
 #[derive(Debug)]
@@ -38,6 +49,7 @@ impl SqliteStorage {
         let storage = Self {
             conn: Mutex::new(conn),
             owner_did,
+            access: Mutex::default(),
         };
         storage.create_tables()?;
         Ok(storage)

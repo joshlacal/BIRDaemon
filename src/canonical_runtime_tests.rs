@@ -1675,3 +1675,353 @@ async fn test_simulated_bot_receive_decrypt_reply_flow() {
     assert_eq!(reply_resp.seq, 11);
     assert_eq!(reply_resp.epoch, 1);
 }
+
+const INVITER: &str = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
+const STRANGER: &str = "did:plc:ssssssssssssssssssssssss";
+
+/// A group that lists this account as pending, invited by `inviter`.
+fn invited_state(room: &str, inviter: &str) -> serde_json::Value {
+    let mut state: serde_json::Value = serde_json::from_str(include_str!(
+        "../tests/fixtures/canonical-conversation-state.json"
+    ))
+    .unwrap();
+    state["coordinates"]["conversationId"] = json!(room);
+    state["metadataSnapshot"]["coordinate"]["conversationId"] =
+        json!({"$bytes": B64.encode(uuid::Uuid::parse_str(room).unwrap().as_bytes())});
+    state["participants"][1]["userDid"] = json!(TEST_DID);
+    state["participants"][1]["invitationProvenance"]["invitedByDid"] = json!(inviter);
+    state
+}
+
+/// Serve conversation states and count acceptances per room. `inviters` lists who each
+/// successive read says invited this account; the last one repeats.
+async fn invitation_server(
+    listener: TcpListener,
+    inviters: Vec<(String, Vec<&'static str>)>,
+    refused: String,
+    accepted: Arc<std::sync::Mutex<Vec<String>>>,
+) {
+    let mut reads = std::collections::HashMap::<String, usize>::new();
+    loop {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        let text = loop {
+            let mut chunk = [0_u8; 8192];
+            let n = stream.read(&mut chunk).await.unwrap();
+            request.extend_from_slice(&chunk[..n]);
+            let text = String::from_utf8_lossy(&request).into_owned();
+            if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                let length = head
+                    .lines()
+                    .find_map(|line| {
+                        line.to_lowercase()
+                            .strip_prefix("content-length: ")?
+                            .parse()
+                            .ok()
+                    })
+                    .unwrap_or(0);
+                if n == 0 || body.len() >= length {
+                    break text;
+                }
+            }
+        };
+        let line = text.lines().next().unwrap();
+        let room = |text: &str| {
+            inviters
+                .iter()
+                .find(|(room, _)| text.contains(room.as_str()))
+                .cloned()
+        };
+        let (status, body) = if line
+            .starts_with("GET /xrpc/blue.catbird.chat.getConversationState?")
+        {
+            let (room, inviters) = room(line).unwrap();
+            let read = reads.entry(room.clone()).or_default();
+            let inviter = inviters[(*read).min(inviters.len() - 1)];
+            *read += 1;
+            let mut state = invited_state(&room, inviter);
+            if accepted.lock().unwrap().contains(&room) && room != refused {
+                state["participants"][1]["status"] = json!("active");
+                state["participants"][1]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("invitationProvenance");
+                state["coordinates"]["stateVersion"] = json!(42);
+            }
+            (
+                200,
+                json!({"state": state, "pendingResetRequests": [], "pendingLeaveRequests": [], "accountDeletions": []}),
+            )
+        } else if line.starts_with("POST /xrpc/blue.catbird.chat.acceptConversation ") {
+            let (room, _) = room(&text).unwrap();
+            accepted.lock().unwrap().push(room.clone());
+            if room == refused {
+                (
+                    403,
+                    json!({"error": "Forbidden", "message": "invitation withdrawn"}),
+                )
+            } else {
+                (200, json!({}))
+            }
+        } else {
+            panic!("unexpected request {line}");
+        };
+        let body = body.to_string();
+        let response = format!(
+            "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len(),
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
+    }
+}
+
+/// An enrolled orchestrator whose chat requests go to `base_url`.
+async fn nest_orchestrator(
+    tmp: &TempDir,
+    base_url: &str,
+) -> (Arc<crate::BirdOrchestrator>, Arc<SqliteStorage>) {
+    let scoped_did = format!("{TEST_DID}#{TEST_DEVICE_ID}");
+    let keychain = FileKeychain::new(tmp.path().join("keychain.json")).unwrap();
+    let mls_context = MLSContext::new(
+        tmp.path().join("mls.db").to_string_lossy().into_owned(),
+        "test-database-key".into(),
+        Box::new(keychain),
+    )
+    .unwrap();
+    mls_context
+        .create_key_package(scoped_did.as_bytes().to_vec())
+        .unwrap();
+    let signer_bytes = mls_context.export_identity_key(scoped_did.clone()).unwrap();
+    let signer: SignatureKeyPair = serde_json::from_slice(&signer_bytes).unwrap();
+    let credentials =
+        Arc::new(FileCredentialStore::new(tmp.path().join("credentials.json")).unwrap());
+    credentials
+        .store_signing_key(TEST_DID, &signer_bytes)
+        .await
+        .unwrap();
+    credentials
+        .install_admitted_device_tuple(TEST_DID, TEST_DEVICE_ID, &scoped_did, 7)
+        .unwrap();
+    let authority = Arc::new(AuthorityState::new());
+    authority.install(test_snapshot(
+        TEST_OPAQUE_SESSION,
+        TEST_DID,
+        TEST_DEVICE_ID,
+        7,
+        &signer,
+    ));
+    let api = Arc::new(
+        BirdApiClient::new(
+            "https://pds.example.invalid".into(),
+            crate::pds_session::PdsSession::new().unwrap(),
+            TEST_DID.into(),
+            "secret".into(),
+        )
+        .with_chat_authority(
+            Arc::new(NestClient::new(base_url).unwrap()),
+            authority,
+            credentials.clone(),
+        ),
+    );
+    let storage = Arc::new(SqliteStorage::new(tmp.path().join("bird.db"), TEST_DID).unwrap());
+    let orch = Arc::new(MLSOrchestrator::new(
+        mls_context,
+        storage.clone(),
+        api.clone(),
+        credentials,
+        OrchestratorConfig::default(),
+    ));
+    api.set_signer(orch.clone());
+    orch.initialize(TEST_DID).await.unwrap();
+    storage
+        .initialize_reply_tracking(TEST_DEVICE_ID, 7)
+        .unwrap();
+    (orch, storage)
+}
+
+#[tokio::test]
+async fn only_invitations_from_listed_accounts_are_accepted() {
+    let listed = "11111111-1111-4111-9111-111111111111".to_owned();
+    let unlisted = "21111111-1111-4111-9111-111111111111".to_owned();
+    let replaced = "31111111-1111-4111-9111-111111111111".to_owned();
+    let refused = "41111111-1111-4111-9111-111111111111".to_owned();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}/", listener.local_addr().unwrap());
+    let accepted = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let server = tokio::spawn(invitation_server(
+        listener,
+        vec![
+            (listed.clone(), vec![INVITER]),
+            (unlisted.clone(), vec![STRANGER]),
+            // Re-invited by somebody else after the listed account was checked.
+            (replaced.clone(), vec![INVITER, STRANGER]),
+            (refused.clone(), vec![INVITER]),
+        ],
+        refused.clone(),
+        accepted.clone(),
+    ));
+
+    let tmp = TempDir::new("listed-invitations");
+    let (orch, storage) = nest_orchestrator(&tmp, &base_url).await;
+    for (room, inviter) in [
+        (&listed, INVITER),
+        (&unlisted, STRANGER),
+        (&replaced, INVITER),
+        (&refused, INVITER),
+    ] {
+        orch.conversations().lock().await.insert(
+            room.clone(),
+            catbird_mls::orchestrator::ConversationView {
+                group_id: hex::encode([2_u8; 32]),
+                conversation_id: room.clone(),
+                epoch: 7,
+                members: vec![],
+                metadata: None,
+                created_at: None,
+                updated_at: None,
+                sequencer_did: None,
+                canonical_state: Some(
+                    serde_json::from_value(invited_state(room, inviter)).unwrap(),
+                ),
+            },
+        );
+    }
+
+    // The SDK may accept by itself while syncing; nothing it signs may leave.
+    assert!(orch.accept_conversation(&unlisted).await.is_err());
+    assert!(accepted.lock().unwrap().is_empty());
+    assert!(storage.accepted_welcomes().unwrap().is_empty());
+
+    let invitations = crate::invitations::Invitations::new(vec![INVITER.into()]);
+    invitations.accept_listed(&orch, TEST_DID).await;
+
+    let mut asked = accepted.lock().unwrap().clone();
+    asked.sort();
+    assert_eq!(asked, [listed.clone(), refused.clone()]);
+    // Only the acceptance that went through still expects a Welcome.
+    let rooms: Vec<String> = storage
+        .accepted_welcomes()
+        .unwrap()
+        .into_iter()
+        .map(|(room, _)| room)
+        .collect();
+    assert_eq!(rooms, std::slice::from_ref(&listed));
+    assert_eq!(
+        crate::replies::waiting_rooms(&orch, TEST_DID)
+            .await
+            .unwrap(),
+        std::collections::HashSet::from([listed])
+    );
+
+    // The next pass repeats neither the acceptance nor, this soon, the failures.
+    invitations.accept_listed(&orch, TEST_DID).await;
+    assert_eq!(accepted.lock().unwrap().len(), 2);
+    server.abort();
+}
+
+#[tokio::test]
+async fn accepted_room_stops_waiting_once_the_server_closes_it() {
+    const ROOM: &str = "51111111-1111-4111-9111-111111111111";
+    const RECOVERY: &str = "61111111-1111-4111-9111-111111111111";
+    let state = |status: &str| {
+        let mut state = invited_state(ROOM, INVITER);
+        state["participants"][1]["status"] = json!(status);
+        if status != "pending" {
+            state["participants"][1]
+                .as_object_mut()
+                .unwrap()
+                .remove("invitationProvenance");
+        }
+        state
+    };
+    let read = |status: &str| {
+        (
+            200,
+            json!({"state": state(status), "pendingResetRequests": [], "pendingLeaveRequests": [], "accountDeletions": []}),
+        )
+    };
+    let refusal = |status, code: &str| (status, json!({"error": code, "message": ""}));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}/", listener.local_addr().unwrap());
+    let answer = Arc::new(std::sync::Mutex::new((200_u16, json!({}))));
+    let answers = answer.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0_u8; 8192];
+            let n = stream.read(&mut request).await.unwrap();
+            let request = String::from_utf8_lossy(&request[..n]).into_owned();
+            let (status, body) =
+                if request.starts_with("GET /xrpc/blue.catbird.chat.getConversationState?") {
+                    answers.lock().unwrap().clone()
+                } else {
+                    // No inventory, so no Welcome can be found.
+                    (
+                        503,
+                        json!({"error": "TemporarilyUnavailable", "message": ""}),
+                    )
+                };
+            let body = body.to_string();
+            let response = format!(
+                "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len(),
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        }
+    });
+
+    let tmp = TempDir::new("closed-invitation");
+    let (orch, storage) = nest_orchestrator(&tmp, &base_url).await;
+    orch.conversations().lock().await.insert(
+        ROOM.into(),
+        catbird_mls::orchestrator::ConversationView {
+            group_id: hex::encode([2_u8; 32]),
+            conversation_id: ROOM.into(),
+            epoch: 7,
+            members: vec![],
+            metadata: None,
+            created_at: None,
+            updated_at: None,
+            sequencer_did: None,
+            canonical_state: Some(serde_json::from_value(state("active")).unwrap()),
+        },
+    );
+
+    // (answer, row kept, still waiting)
+    for (reply, kept, waiting) in [
+        (read("active"), true, true),
+        (refusal(503, "TemporarilyUnavailable"), true, true),
+        (refusal(400, "DeviceRevoked"), true, true),
+        // Also the answer while a returning device waits to be let back in.
+        (refusal(400, "AccessOutsideMembershipInterval"), true, false),
+        (read("active"), true, true),
+        // Removed and invited again: the acceptance above is spent.
+        (read("pending"), false, false),
+        (refusal(400, "NotEntitled"), false, false),
+        (refusal(400, "ConversationNotFound"), false, false),
+    ] {
+        storage
+            .retain_accepted_welcome(ROOM, RECOVERY, &hex::encode([2_u8; 32]), 0, 42)
+            .unwrap();
+        *answer.lock().unwrap() = reply.clone();
+        crate::replies::resume_accepted_welcomes(&orch, TEST_DID)
+            .await
+            .unwrap();
+        assert_eq!(
+            !storage.accepted_welcomes().unwrap().is_empty(),
+            kept,
+            "{reply:?}"
+        );
+        assert_eq!(
+            !crate::replies::waiting_rooms(&orch, TEST_DID)
+                .await
+                .unwrap()
+                .is_empty(),
+            waiting,
+            "{reply:?}"
+        );
+    }
+    server.abort();
+}

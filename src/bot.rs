@@ -10,6 +10,7 @@ use catbird_mls::MLSContext;
 use crate::bridge_client::BridgeClient;
 use crate::config::BirdConfig;
 use crate::credentials::FileCredentialStore;
+use crate::invitations::Invitations;
 use crate::storage::SqliteStorage;
 use crate::websocket::MlsWebSocket;
 use crate::xrpc_client::BirdApiClient;
@@ -28,6 +29,7 @@ pub struct BirdBot {
     #[allow(dead_code)]
     config: BirdConfig,
     sync: Arc<Mutex<()>>,
+    invitations: Arc<Invitations>,
 }
 
 impl BirdBot {
@@ -43,6 +45,7 @@ impl BirdBot {
             api_client,
             orchestrator,
             llm: Arc::new(llm),
+            invitations: Arc::new(Invitations::new(config.accept_invitations_from.clone())),
             config,
             sync: Default::default(),
         }
@@ -59,7 +62,12 @@ impl BirdBot {
         tracing::info!("Running initial sync with server...");
         if let Err(e) = self.orchestrator.sync_with_server(true).await {
             tracing::warn!("Initial sync failed (non-fatal): {}", e);
+        } else {
+            crate::replies::resume_accepted_welcomes(&self.orchestrator, &self.did).await?;
         }
+        self.invitations
+            .accept_listed(&self.orchestrator, &self.did)
+            .await;
 
         // Log gaps before the subscription reconciles the authenticated inventory.
         self.log_epoch_gaps().await;
@@ -72,12 +80,15 @@ impl BirdBot {
             self.orchestrator.clone(),
             self.did.clone(),
             self.sync.clone(),
+            self.invitations.clone(),
         );
         let ws_reconnect = ws.reconnect_handle();
         let mut events = ws.subscribe(shutdown_rx);
 
         // The inventory service retains up to eight independent snapshots per 15 minutes.
-        let mut sync_interval = tokio::time::interval(std::time::Duration::from_secs(125));
+        // Accepting an invitation and joining its group take about three, so leave room.
+        let period = if self.invitations.enabled() { 300 } else { 125 };
+        let mut sync_interval = tokio::time::interval(std::time::Duration::from_secs(period));
         sync_interval.tick().await; // Skip the first immediate tick
 
         let mut retries = tokio::time::interval(std::time::Duration::from_secs(10));
@@ -91,17 +102,22 @@ impl BirdBot {
                 self.process_replies().await?;
             }
         };
-        tokio::pin!(dispatch);
+        // Runs beside `dispatch`, never inside a branch: both take the sync lock, and a
+        // branch that waits for it would stop polling the future that holds it.
+        let periodic = async {
+            loop {
+                sync_interval.tick().await;
+                self.sync_and_reconnect_if_needed(&ws_reconnect).await;
+            }
+        };
         tracing::info!("Bot event loop running. Waiting for messages...");
-        loop {
-            tokio::select! {
-                result=&mut dispatch=>return result,
-                _=sync_interval.tick()=>self.sync_and_reconnect_if_needed(&ws_reconnect).await,
-                _=tokio::signal::ctrl_c()=>{
-                    let _=shutdown_tx.send(true);
-                    self.orchestrator.shutdown().await;
-                    break;
-                }
+        // `select!` drops both futures, and any lock they hold, before running a branch.
+        tokio::select! {
+            result=dispatch=>return result,
+            ()=periodic=>{}
+            _=tokio::signal::ctrl_c()=>{
+                let _=shutdown_tx.send(true);
+                self.orchestrator.shutdown().await;
             }
         }
         tracing::info!("BIRD bot shut down");
@@ -175,16 +191,27 @@ impl BirdBot {
     /// Run periodic sync and trigger WebSocket reconnect if new conversations are discovered.
     async fn sync_and_reconnect_if_needed(&self, ws_reconnect: &Arc<Notify>) {
         let _guard = self.sync.lock().await;
+        let waited = self.waiting().await;
+        let count_before = self.orchestrator.conversations().lock().await.len();
+
+        // Messages and accepted rooms are read without a new inventory, so a failed sync
+        // does not hold them back.
+        let synced = match self.orchestrator.sync_with_server(false).await {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!(%error, "Periodic sync failed");
+                false
+            }
+        };
         if let Err(error) =
             crate::replies::resume_accepted_welcomes(&self.orchestrator, &self.did).await
         {
             tracing::warn!(%error,"Accepted Welcome deferred");
         }
-        let count_before = self.orchestrator.conversations().lock().await.len();
-
-        if let Err(e) = self.orchestrator.sync_with_server(false).await {
-            tracing::warn!("Periodic sync failed: {}", e);
-            return;
+        if synced {
+            self.invitations
+                .accept_listed(&self.orchestrator, &self.did)
+                .await;
         }
 
         if let Err(error) = crate::replies::catch_up(&self.orchestrator, &self.did).await {
@@ -192,7 +219,14 @@ impl BirdBot {
         }
         let count_after = self.orchestrator.conversations().lock().await.len();
 
-        if count_after > count_before {
+        if self.waiting().await {
+            // A new subscription cannot start yet, so keep the one that may be running.
+            return;
+        }
+        if waited {
+            tracing::info!("Every accepted conversation is settled; reconnecting WebSocket");
+            ws_reconnect.notify_one();
+        } else if count_after > count_before {
             tracing::info!(
                 before = count_before,
                 after = count_after,
@@ -200,6 +234,16 @@ impl BirdBot {
                 "New conversations discovered during sync — triggering WebSocket reconnect"
             );
             ws_reconnect.notify_one();
+        }
+    }
+
+    async fn waiting(&self) -> bool {
+        match crate::replies::waiting_rooms(&self.orchestrator, &self.did).await {
+            Ok(rooms) => !rooms.is_empty(),
+            Err(error) => {
+                tracing::warn!(%error, "Accepted conversations unreadable");
+                false
+            }
         }
     }
 

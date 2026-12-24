@@ -5,6 +5,7 @@ mod bridge_client;
 mod chat_authority;
 mod config;
 mod credentials;
+mod invitations;
 mod keychain;
 
 mod replies;
@@ -226,11 +227,20 @@ async fn main() -> anyhow::Result<()> {
                         .reply_cursor(&room, Some(prior), prior)?;
                 }
             }
-            initialize_joined_coordinates(&orchestrator, &credentials, &did).await?;
+            if let Err(error) =
+                initialize_joined_coordinates(&orchestrator, &credentials, &did).await
+            {
+                // One unreadable room must not stop the others; catch-up tries again.
+                tracing::warn!(%error, "Joined conversation not verified yet");
+            }
             if let Some(conversation_id) = invitation {
                 let accepted = replies::EXPLICIT_ACCEPT
                     .scope(
-                        (orchestrator.storage().clone(), conversation_id.to_owned()),
+                        replies::ExplicitAccept {
+                            storage: orchestrator.storage().clone(),
+                            room: conversation_id.to_owned(),
+                            inviters: None,
+                        },
                         orchestrator.accept_conversation(conversation_id),
                     )
                     .await?;
@@ -271,6 +281,17 @@ async fn main() -> anyhow::Result<()> {
                 }
                 orchestrator.shutdown().await;
                 return Ok(());
+            }
+            if !config.accept_invitations_from.is_empty() {
+                // The delivery service refuses invitations to an account that has not
+                // declared encrypted chat, so none could arrive without this record.
+                // Rooms the account is already in work without it, so a failure is not fatal.
+                if let Err(error) = api_client
+                    .ensure_chat_declaration_published(&config.chat_delivery_service)
+                    .await
+                {
+                    tracing::warn!(%error, "Chat declaration not published; restart to try again");
+                }
             }
             tracing::info!("Clean-chat authority established; starting BIRD bot loop");
             let llm = crate::bridge_client::BridgeClient::new("http://127.0.0.1:8789");
@@ -468,6 +489,7 @@ async fn initialize_joined_coordinates(
     let device = credentials
         .get_admitted_device_tuple(did)?
         .ok_or_else(|| anyhow::anyhow!("admitted device is missing"))?;
+    let mut failure = None;
     for (id, group_hex, epoch) in groups {
         let state = match orchestrator
             .api_client()
@@ -475,14 +497,16 @@ async fn initialize_joined_coordinates(
             .await
         {
             Ok(state) => state,
-            Err(catbird_mls::orchestrator::error::OrchestratorError::ServerError {
-                status: 403 | 404,
-                ..
-            }) => {
+            Err(error) if replies::closed_to_this_device(&error) => {
                 tracing::warn!(conversation_id=%id,"Joined conversation is no longer accessible");
                 continue;
             }
-            Err(error) => return Err(error.into()),
+            Err(error) => {
+                // Check the other rooms too, then report the first failure.
+                tracing::warn!(conversation_id=%id,%error,"Joined conversation unreadable");
+                failure.get_or_insert(error);
+                continue;
+            }
         };
         let c = &state.coordinates;
         let group = c.group_id.0.clone();
@@ -523,7 +547,7 @@ async fn initialize_joined_coordinates(
             tracing::info!(conversation_id=%id,"Restored lifecycle coordinates for verified Welcome membership");
         }
     }
-    Ok(())
+    failure.map_or(Ok(()), |error| Err(error.into()))
 }
 
 async fn prepare_admitted_device_runtime(
