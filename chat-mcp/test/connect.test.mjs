@@ -72,6 +72,12 @@ test("connect.sh opens only a free port, only with a passphrase, and closes it a
   }
   assert.deepEqual(open()["mac.example.ts.net:10000"], { Handlers: { "/": { Proxy: `http://127.0.0.1:${port}` } } });
 
+  // A server connect.sh didn't start must not be put online, or be called stopped.
+  const pid = fs.readFileSync(path.join(state, "server.pid"), "utf8");
+  fs.rmSync(path.join(state, "server.pid"));
+  assert.match(run([], "a long enough passphrase\n").stderr, /already answers/);
+  fs.writeFileSync(path.join(state, "server.pid"), pid);
+
   assert.equal(run(["stop"]).status, 0);
   assert.deepEqual(open(), terpscout);
   assert.equal(await health(), null);

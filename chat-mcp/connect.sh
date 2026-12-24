@@ -30,11 +30,10 @@ stop_server() {
   [ -f "$state/server.pid" ] || return 0
   pid=$(cat "$state/server.pid")
   # The number may have been reused since, so check what it is before stopping it.
-  case $(ps -p "$pid" -o command= 2>/dev/null) in
-    *"$PWD/server.mjs"*)
-      kill "$pid"
-      while kill -0 "$pid" 2>/dev/null; do sleep 0.2; done ;;
-  esac
+  if pgrep -f server.mjs | grep -qx "$pid"; then
+    kill "$pid"
+    while kill -0 "$pid" 2>/dev/null; do sleep 0.2; done
+  fi
   rm -f "$state/server.pid"
 }
 
@@ -53,6 +52,8 @@ if [ "$port" = 443 ]; then url=https://$name; else url=https://$name:$port; fi
 
 node setup.mjs "$url"
 stop_server
+# An older server here would go on taking the old passphrase.
+if curl -s --max-time 2 -o /dev/null "$target"; then fail "Something else already answers on $target. Stop it, then run this again."; fi
 nohup node "$PWD/server.mjs" >>"$state/server.log" 2>&1 </dev/null &
 echo $! >"$state/server.pid"
 tries=0
