@@ -30,4 +30,8 @@ To accept a group invitation, stop the running daemon, run `bird-daemon --accept
 
 When reconnecting, the daemon advances only the exact accepted group Welcome cursor and reconciles joined-room history. Rooms with a saved SDK cursor resume from that sequence number; upgraded legacy rooms without a saved cursor seed their cursor from the first authenticated snapshot before live sync begins. Incoming messages and prepared encrypted replies are persisted so interrupted sends retry idempotently and verify their own landed ciphertext entry.
 
+## Test chat from Claude
+
+[`chat-mcp/`](chat-mcp/README.md) is an MCP server with tools to list, read and send encrypted test messages. It runs a throwaway chat server with made-up accounts, and it can also be the reply bridge on `127.0.0.1:8789` for allowlisted test accounts.
+
 See [SECURITY.md](SECURITY.md) to report a security vulnerability. Dual-licensed under `MIT OR Apache-2.0`.
