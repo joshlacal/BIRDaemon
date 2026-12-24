@@ -1739,6 +1739,45 @@ impl BirdApiClient {
         ))
     }
 
+    /// Publish `blue.catbird.chat.declaration/self` when the account has none.
+    /// An existing record is the account owner's choice and stays as it is.
+    pub async fn ensure_chat_declaration_published(&self, delivery_service: &str) -> Result<()> {
+        const COLLECTION: &str = "blue.catbird.chat.declaration";
+        let expected_uri = format!("at://{}/{COLLECTION}/self", self.did);
+        let declared = |records: &[serde_json::Value]| {
+            records
+                .iter()
+                .any(|row| row["uri"].as_str() == Some(&expected_uri))
+        };
+        if declared(&self.list_repo_records(COLLECTION).await?) {
+            return Ok(());
+        }
+        let body = catbird_mls::client::chat_wire::build_pds_chat_declaration_put_record_body(
+            &self.did,
+            delivery_service,
+        )?;
+        let creation = self
+            .session
+            .exchange(
+                &self.pds_endpoint,
+                &self.did,
+                &self.app_password,
+                reqwest::Method::POST,
+                "com.atproto.repo.createRecord",
+                &[],
+                Some(petrel::xrpc::XrpcBody::json(body)),
+            )
+            .await;
+        if declared(&self.list_repo_records(COLLECTION).await?) {
+            tracing::info!("Published the account's chat declaration");
+            return Ok(());
+        }
+        creation?;
+        Err(OrchestratorError::Credential(
+            "chat declaration is not visible at its owner PDS".into(),
+        ))
+    }
+
     async fn list_repo_records(&self, collection: &str) -> Result<Vec<serde_json::Value>> {
         let mut records = Vec::new();
         let mut cursor = None::<String>;

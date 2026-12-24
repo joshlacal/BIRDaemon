@@ -28,6 +28,8 @@ Set `BIRD_DATA_DIR` to an isolated directory to run a separate daemon profile (c
 
 To accept a group invitation, stop the running daemon, run `bird-daemon --accept-invitation <conversation-uuid>` against the same profile, and restart `bird-daemon` after acceptance completes.
 
+To let chosen accounts invite the bot while it runs, list their DIDs in `config.json` as `"acceptInvitationsFrom": ["did:plc:..."]`. The daemon then publishes the account's chat declaration (`blue.catbird.chat.declaration/self`, open to invitations) if it has none, because the delivery service refuses invitations to an account without one. It accepts group invitations from the listed accounts only and leaves every other invitation pending. An existing declaration is never changed.
+
 When reconnecting, the daemon advances only the exact accepted group Welcome cursor and reconciles joined-room history. Rooms with a saved SDK cursor resume from that sequence number; upgraded legacy rooms without a saved cursor seed their cursor from the first authenticated snapshot before live sync begins. Incoming messages and prepared encrypted replies are persisted so interrupted sends retry idempotently and verify their own landed ciphertext entry.
 
 ## Test chat from Claude

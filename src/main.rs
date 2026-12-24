@@ -5,6 +5,7 @@ mod bridge_client;
 mod chat_authority;
 mod config;
 mod credentials;
+mod invitations;
 mod keychain;
 
 mod replies;
@@ -271,6 +272,13 @@ async fn main() -> anyhow::Result<()> {
                 }
                 orchestrator.shutdown().await;
                 return Ok(());
+            }
+            if !config.accept_invitations_from.is_empty() {
+                // The delivery service refuses invitations to an account that has not
+                // declared encrypted chat, so none could arrive without this record.
+                api_client
+                    .ensure_chat_declaration_published(&config.chat_delivery_service)
+                    .await?;
             }
             tracing::info!("Clean-chat authority established; starting BIRD bot loop");
             let llm = crate::bridge_client::BridgeClient::new("http://127.0.0.1:8789");

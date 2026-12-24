@@ -41,14 +41,21 @@ pub struct MlsWebSocket {
     reconnect: Arc<Notify>,
     did: String,
     sync: Arc<Mutex<()>>,
+    accept_invitations_from: Vec<String>,
 }
 
 impl MlsWebSocket {
-    pub fn new(orchestrator: Arc<BirdOrchestrator>, did: String, sync: Arc<Mutex<()>>) -> Self {
+    pub fn new(
+        orchestrator: Arc<BirdOrchestrator>,
+        did: String,
+        sync: Arc<Mutex<()>>,
+        accept_invitations_from: Vec<String>,
+    ) -> Self {
         Self {
             orchestrator,
             did,
             sync,
+            accept_invitations_from,
             reconnect: Arc::new(Notify::new()),
         }
     }
@@ -117,7 +124,18 @@ impl MlsWebSocket {
                     let event = serde_json::to_string(&value)?;
                     let _guard = self.sync.lock().await;
                     let outcome = self.orchestrator.apply_subscription_frame(&event).await?;
-                    if matches!(&outcome, SubscriptionDispatchOutcome::OtherEvent { .. }) {
+                    if let SubscriptionDispatchOutcome::OtherEvent { event_type, .. } = &outcome {
+                        // This event has just refreshed the inventory.
+                        crate::invitations::accept_listed(
+                            &self.orchestrator,
+                            &self.did,
+                            &self.accept_invitations_from,
+                        )
+                        .await;
+                        if event_type == "blue.catbird.chat.defs#welcomeAvailableEvent" {
+                            crate::replies::resume_accepted_welcomes(&self.orchestrator, &self.did)
+                                .await?;
+                        }
                         crate::replies::catch_up(&self.orchestrator, &self.did).await?;
                     }
                     let _ = tx.try_send(());

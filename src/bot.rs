@@ -60,6 +60,12 @@ impl BirdBot {
         if let Err(e) = self.orchestrator.sync_with_server(true).await {
             tracing::warn!("Initial sync failed (non-fatal): {}", e);
         }
+        crate::invitations::accept_listed(
+            &self.orchestrator,
+            &self.did,
+            &self.config.accept_invitations_from,
+        )
+        .await;
 
         // Log gaps before the subscription reconciles the authenticated inventory.
         self.log_epoch_gaps().await;
@@ -72,6 +78,7 @@ impl BirdBot {
             self.orchestrator.clone(),
             self.did.clone(),
             self.sync.clone(),
+            self.config.accept_invitations_from.clone(),
         );
         let ws_reconnect = ws.reconnect_handle();
         let mut events = ws.subscribe(shutdown_rx);
@@ -186,6 +193,12 @@ impl BirdBot {
             tracing::warn!("Periodic sync failed: {}", e);
             return;
         }
+        crate::invitations::accept_listed(
+            &self.orchestrator,
+            &self.did,
+            &self.config.accept_invitations_from,
+        )
+        .await;
 
         if let Err(error) = crate::replies::catch_up(&self.orchestrator, &self.did).await {
             tracing::warn!(%error,"Reply catch-up deferred");

@@ -41,6 +41,11 @@ The default profile directory is `~/Library/Application Support/BirdDaemon`. Ove
 }
 ```
 
+Two more fields are optional:
+
+- `acceptInvitationsFrom`: account DIDs whose group invitations the running daemon accepts ([src/invitations.rs](src/invitations.rs)). Leave it out to accept none. When it is set, startup also publishes the account's `blue.catbird.chat.declaration/self` record if there is none; the delivery service refuses invitations to an account without one.
+- `chatDeliveryService`: the service DID named in that declaration. It defaults to `did:web:chat.catbird.blue`.
+
 Start the reply bridge on `http://127.0.0.1:8789` and set `BIRD_NEST_BASE_URL` (for example `https://api.catbird.blue`) to enable the live chat loop. Without `BIRD_NEST_BASE_URL`, `bird-daemon` initializes local SQLCipher MLS state and exits cleanly. Override the default `info` tracing filter with `RUST_LOG`. See [README.md](README.md#build-and-run) for invitation acceptance commands.
 
 ## Follow a message through the daemon
