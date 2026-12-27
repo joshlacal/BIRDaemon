@@ -21,7 +21,7 @@ use std::sync::Arc;
 use tracing_subscriber::EnvFilter;
 
 use crate::chat_authority::{AuthorityError, AuthoritySnapshot, AuthorityState, NestClient};
-use crate::config::{data_dir, load_config, load_secrets};
+use crate::config::{data_dir, load_app_password, load_config, BirdConfig};
 use crate::credentials::{FileCredentialStore, PendingEnrollment};
 use crate::keychain::FileKeychain;
 use crate::storage::SqliteStorage;
@@ -44,27 +44,123 @@ use petrel_catbird::generated::blue::catbird::chat;
 use sha2::Digest as _;
 mod pds_session;
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    tls::install_crypto_provider();
+#[derive(Debug, PartialEq, Eq)]
+enum CliAction {
+    Help,
+    Version,
+    CheckConfig,
+    Run { accept_invitation: Option<String> },
+}
 
-    let arguments: Vec<String> = std::env::args().skip(1).collect();
-    let invitation = match arguments.as_slice() {
-        [] => None,
-        [flag] if flag == "--help" || flag == "-h" => {
-            println!("bird-daemon [--accept-invitation <conversation-uuid>]\nRun the bot, or accept one invitation and exit.");
-            return Ok(());
+const HELP_TEXT: &str = "\
+bird-daemon — Headless end-to-end encrypted MLS chatbot daemon for Catbird
+
+USAGE:
+  bird-daemon
+      Start the daemon (initializes local SQLCipher MLS state; runs live bot loop when BIRD_NEST_BASE_URL is set).
+  bird-daemon --accept-invitation <conversation-uuid>
+      Accept one pending group invitation (canonical lowercase UUIDv4), process Welcome if ready, and exit.
+  bird-daemon --check-config
+      Check local settings and password presence offline. This does not authenticate the account.
+  bird-daemon --version | -V
+      Print the bird-daemon version and exit.
+  bird-daemon --help | -h
+      Print this help text and exit.
+
+ENVIRONMENT:
+  BIRD_DATA_DIR       Profile directory containing config.json and optional .env
+                      (default: ~/Library/Application Support/BirdDaemon).
+  BIRD_APP_PASSWORD   AT Protocol app password (read from environment or <BIRD_DATA_DIR>/.env).
+  BIRD_NEST_BASE_URL  Nest gateway URL (e.g. https://api.catbird.blue) enabling live chat & invitation acceptance.
+  RUST_LOG            Tracing filter (default: info).";
+
+fn parse_cli_args(arguments: &[String]) -> anyhow::Result<CliAction> {
+    match arguments {
+        [] => Ok(CliAction::Run {
+            accept_invitation: None,
+        }),
+        [flag] if flag == "--help" || flag == "-h" => Ok(CliAction::Help),
+        [flag] if flag == "--version" || flag == "-V" => Ok(CliAction::Version),
+        [flag] if flag == "--check-config" => Ok(CliAction::CheckConfig),
+        [flag] if flag == "--accept-invitation" => {
+            anyhow::bail!("--accept-invitation requires a <conversation-uuid> argument")
         }
         [flag, id] if flag == "--accept-invitation" => {
-            let parsed = uuid::Uuid::parse_str(id)?;
+            let parsed = uuid::Uuid::parse_str(id).map_err(|_| {
+                anyhow::anyhow!("expected a canonical lowercase UUIDv4 conversation ID")
+            })?;
             anyhow::ensure!(
-                parsed.get_version_num() == 4 && parsed.to_string() == *id,
-                "expected a canonical conversation UUID"
+                parsed.get_version_num() == 4 && parsed.get_variant() == uuid::Variant::RFC4122 && parsed.to_string() == *id,
+                "expected a canonical lowercase UUIDv4 conversation ID"
             );
-            Some(id.as_str())
+            Ok(CliAction::Run {
+                accept_invitation: Some(id.clone()),
+            })
         }
-        _ => anyhow::bail!("expected bird-daemon [--accept-invitation <conversation-uuid>]"),
+        _ => anyhow::bail!(
+            "unrecognized arguments (run `bird-daemon --help` for usage): expected `bird-daemon [--accept-invitation <conversation-uuid> | --check-config]`"
+        ),
+    }
+}
+
+fn main() -> anyhow::Result<()> {
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    let action = parse_cli_args(&arguments)?;
+    match action {
+        CliAction::Help => {
+            println!("{HELP_TEXT}");
+            return Ok(());
+        }
+        CliAction::Version => {
+            println!("bird-daemon {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        _ => {}
+    }
+
+    let dir = data_dir()?;
+    let config = load_config(&dir)?;
+    let password = load_app_password(&dir)?;
+    run(action, dir, config, password)
+}
+
+#[tokio::main]
+async fn run(
+    action: CliAction,
+    data_dir: std::path::PathBuf,
+    config: BirdConfig,
+    app_password: String,
+) -> anyhow::Result<()> {
+    tls::install_crypto_provider();
+    let nest = match std::env::var("BIRD_NEST_BASE_URL") {
+        Ok(base_url) => {
+            Some(Arc::new(NestClient::new(&base_url).map_err(|_| {
+                anyhow::anyhow!("BIRD_NEST_BASE_URL is invalid")
+            })?))
+        }
+        Err(std::env::VarError::NotPresent) => None,
+        Err(_) => anyhow::bail!("BIRD_NEST_BASE_URL is invalid"),
     };
+    let invitation = match action {
+        CliAction::CheckConfig => {
+            let mode = if nest.is_some() {
+                "configured"
+            } else {
+                "disabled"
+            };
+            println!("Local configuration OK. Chat gateway {mode}. Credentials were not verified.");
+            return Ok(());
+        }
+        CliAction::Run { accept_invitation } => accept_invitation,
+        _ => unreachable!("help and version already handled"),
+    };
+
+    // An invitation cannot be accepted without a gateway. Refuse before
+    // opening an account session or initializing the local device store.
+    anyhow::ensure!(
+        invitation.is_none() || nest.is_some(),
+        "accepting an invitation requires BIRD_NEST_BASE_URL"
+    );
 
     // Init tracing
     tracing_subscriber::fmt()
@@ -75,22 +171,16 @@ async fn main() -> anyhow::Result<()> {
 
     tracing::info!("BIRD Daemon starting...");
 
-    // Load config
-    let config = load_config()?;
-    let secrets = load_secrets()?;
-    tracing::info!("Handle: {}", config.handle);
-    tracing::info!("LLM: {} at {}", config.llm_model, config.llm_base_url);
-
+    tracing::info!("Reply bridge at http://127.0.0.1:8789");
     tracing::info!("Authenticating as {}...", config.handle);
     let session = PdsSession::new()?;
-    let login = session.login(&config.handle, &secrets.app_password).await?;
+    let login = session.login(&config.handle, &app_password).await?;
     let did = login.did.to_string();
     let pds_endpoint = login.pds_url.as_str().trim_end_matches('/').to_owned();
 
     tracing::info!("Authenticated! DID: {}", did);
     tracing::info!("PDS endpoint: {}", pds_endpoint);
 
-    let data_dir = data_dir();
     std::fs::create_dir_all(&data_dir)?;
     let creds_path = data_dir.join("credentials.json");
     let credentials = Arc::new(
@@ -114,19 +204,11 @@ async fn main() -> anyhow::Result<()> {
             result.map_err(|_| AuthorityError::Unavailable)
         },
     )));
-    let nest = match std::env::var("BIRD_NEST_BASE_URL") {
-        Ok(base_url) => {
-            Some(Arc::new(NestClient::new(&base_url).map_err(|_| {
-                anyhow::anyhow!("BIRD_NEST_BASE_URL is invalid")
-            })?))
-        }
-        Err(_) => None,
-    };
     let api_client = BirdApiClient::new(
         pds_endpoint.clone(),
         session,
         did.clone(),
-        secrets.app_password.clone(),
+        app_password.clone(),
     );
     let api_client = if let Some(nest) = &nest {
         Arc::new(api_client.with_chat_authority(
@@ -154,8 +236,7 @@ async fn main() -> anyhow::Result<()> {
     // Use a sanitized DID for the database filename (replace : and . with _)
     let did_sanitized = did.replace([':', '.'], "_");
     let mls_db_path = mls_state_dir.join(format!("{}.db", did_sanitized));
-    let mls_db_key =
-        get_or_create_mls_db_key(&mls_state_dir, &did_sanitized, &secrets.app_password)?;
+    let mls_db_key = get_or_create_mls_db_key(&mls_state_dir, &did_sanitized, &app_password)?;
     let mls_context = MLSContext::new(
         mls_db_path.to_string_lossy().to_string(),
         mls_db_key,
@@ -189,10 +270,6 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!("Orchestrator initialized");
 
     let Some(nest) = nest else {
-        anyhow::ensure!(
-            invitation.is_none(),
-            "accepting an invitation requires BIRD_NEST_BASE_URL"
-        );
         tracing::warn!(
             "Clean-chat authority disabled: BIRD_NEST_BASE_URL is not configured; chat bot loop will not start"
         );
@@ -233,7 +310,7 @@ async fn main() -> anyhow::Result<()> {
                 // One unreadable room must not stop the others; catch-up tries again.
                 tracing::warn!(%error, "Joined conversation not verified yet");
             }
-            if let Some(conversation_id) = invitation {
+            if let Some(conversation_id) = invitation.as_deref() {
                 let accepted = replies::EXPLICIT_ACCEPT
                     .scope(
                         replies::ExplicitAccept {
@@ -781,4 +858,70 @@ fn enrollment_body(
         &crate::chat::defs::SignedDeviceEnrollmentBody::DeviceEnrollmentBody(Box::new(body)),
     )
     .map_err(|error| anyhow::anyhow!("failed to serialize generated enrollment DTO: {error}"))
+}
+
+#[cfg(test)]
+mod cli_arg_tests {
+    use super::{parse_cli_args, CliAction, HELP_TEXT};
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn cli_parses_help_version_check_config_and_canonical_uuid_v4() {
+        assert_eq!(
+            parse_cli_args(&args(&[])).unwrap(),
+            CliAction::Run {
+                accept_invitation: None
+            }
+        );
+        assert_eq!(parse_cli_args(&args(&["--help"])).unwrap(), CliAction::Help);
+        assert_eq!(parse_cli_args(&args(&["-h"])).unwrap(), CliAction::Help);
+        assert_eq!(
+            parse_cli_args(&args(&["--version"])).unwrap(),
+            CliAction::Version
+        );
+        assert_eq!(parse_cli_args(&args(&["-V"])).unwrap(), CliAction::Version);
+        assert_eq!(
+            parse_cli_args(&args(&["--check-config"])).unwrap(),
+            CliAction::CheckConfig
+        );
+
+        let valid_v4 = "11111111-1111-4111-8111-111111111111";
+        assert_eq!(
+            parse_cli_args(&args(&["--accept-invitation", valid_v4])).unwrap(),
+            CliAction::Run {
+                accept_invitation: Some(valid_v4.to_string())
+            }
+        );
+
+        assert!(HELP_TEXT.contains("BIRD_DATA_DIR"));
+        assert!(HELP_TEXT.contains("BIRD_NEST_BASE_URL"));
+        assert!(HELP_TEXT.contains("--check-config"));
+    }
+
+    #[test]
+    fn cli_rejects_missing_or_noncanonical_invitation_uuid_with_clear_message() {
+        let missing = parse_cli_args(&args(&["--accept-invitation"]))
+            .unwrap_err()
+            .to_string();
+        assert!(missing.contains("requires a <conversation-uuid>"));
+
+        let uppercase = parse_cli_args(&args(&[
+            "--accept-invitation",
+            "11111111-1111-4111-8111-11111111111A",
+        ]))
+        .unwrap_err()
+        .to_string();
+        assert!(uppercase.contains("canonical lowercase UUIDv4"));
+
+        assert!(parse_cli_args(&args(&[
+            "--accept-invitation",
+            "11111111-1111-4111-0111-111111111111",
+        ]))
+        .is_err());
+        let unknown = parse_cli_args(&args(&["--bogus"])).unwrap_err().to_string();
+        assert!(unknown.contains("--help"));
+    }
 }

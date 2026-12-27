@@ -22,9 +22,9 @@ Use the scoped imperative commit prefix `BIRDaemon: <summary>` and use `jj` as t
 
 ## Configure a profile
 
-The default profile directory is `~/Library/Application Support/BirdDaemon`. Override it with `BIRD_DATA_DIR` before launch. Populate both files below inside the profile directory:
+The default profile directory is `~/Library/Application Support/BirdDaemon`. Override it with `BIRD_DATA_DIR` before launch. Supply these settings, then run `bird-daemon --check-config` for an offline check of the profile and gateway URL.
 
-- `.env`: set `BIRD_APP_PASSWORD` to the bot account's AT Protocol app password (required at startup).
+- In the process environment or a profile `.env` file, set `BIRD_APP_PASSWORD` to the bot account's AT Protocol app password (required at startup).
 - `config.json`: include every field below (replacing `handle` with the bot's AT Protocol handle; `llm*`, `systemPrompt`, and policy fields remain required by the config deserializer even when `llmBackend` is `"bridge"`):
 
 ```json

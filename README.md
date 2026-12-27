@@ -21,8 +21,11 @@ On first start, the daemon opens a browser for a one-time loopback device enroll
 export CMAKE_POLICY_VERSION_MINIMUM=3.5  # optional fallback if outside .cargo/config.toml
 scripts/check-canonical-sibling-provenance.sh
 cargo build --locked --release
+./target/release/bird-daemon --check-config
 BIRD_NEST_BASE_URL=https://api.catbird.blue ./target/release/bird-daemon
 ```
+
+Run `bird-daemon --check-config` to validate the profile, password presence, and optional gateway URL without signing in, creating a database, or enrolling a device. It cannot verify that a password works. Set `BIRD_APP_PASSWORD` in the environment or the profile’s `.env` file. Process variables take precedence, and a malformed file stops startup. Run `bird-daemon --help` for the available commands.
 
 Set `BIRD_DATA_DIR` to an isolated directory to run a separate daemon profile (containing `.env`, `config.json`, `bird.db`, and `mls-state/`). On macOS, the system Keychain entry for the `nest` session is keyed by account DID, so use a distinct bot account when qualifying a second profile on the same machine.
 
